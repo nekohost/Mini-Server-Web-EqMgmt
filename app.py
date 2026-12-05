@@ -40,6 +40,7 @@ from utils.roadmap_auth import email_verification_proof, matches_email_verificat
 from utils.admin_accounts import account_creator, create_account
 from utils.http_security import client_ip, legacy_audit_payloads, password_reset_origin, referrer_path
 from utils import access_log_cleanup, http_audit_queue
+from utils.mcp_bridge import install_mcp_bridge  # 소유자 전용 MCP 로그인 위임·로그 중계(독립 모듈)
 from utils.strata_integration import install_strata, visible_portal_menus  # Retired UI tombstones and legacy-menu suppression only.
 from utils.ai_assistant import install_assistant, visible_assistant_menus  # 독립 사용자 AI·내부 큐·서버 권한 경계.
 
@@ -3056,6 +3057,10 @@ def portal_page():
     [의존성 관계]: portal.html
     [변경 시 영향도]: 사용자 대시보드 및 메뉴 링크 진입 화면에 영향을 줍니다.
     """
+    bridge = app.extensions.get('mcp_bridge')  # 브리지를 설치하지 않은 앱(함수 추출 테스트 등)에서도 포털은 그대로 열린다
+    resume = bridge['resume']() if bridge else None  # 로그인 전 받은 MCP 인가 요청만 이어 감(소유자 확인 후)
+    if resume is not None:
+        return resume
     return render_template('portal.html', user=session['user'])
 
 
@@ -4581,7 +4586,9 @@ def get_portal_menus():
     rows = cursor.fetchall()
     conn.close()
 
-    return jsonify(visible_assistant_menus(visible_portal_menus(rows, role, app.config), role, app.config))
+    menus = visible_assistant_menus(visible_portal_menus(rows, role, app.config), role, app.config)
+    bridge = app.extensions.get('mcp_bridge')  # 브리지 미설치 시 기존 메뉴만 돌려준다
+    return jsonify(menus + (bridge['menus']('portal') if bridge else []))
 
 @app.route('/api/menus/children/<parent_code>')
 @login_required
@@ -4620,7 +4627,9 @@ def get_children_menus(parent_code):
 
     menus = [dict(r) for r in cursor.fetchall()]
     conn.close()
-    return jsonify(visible_assistant_menus(visible_portal_menus(menus, role, app.config), role, app.config))
+    menus = visible_assistant_menus(visible_portal_menus(menus, role, app.config), role, app.config)
+    bridge = app.extensions.get('mcp_bridge')  # 브리지 미설치 시 기존 메뉴만 돌려준다
+    return jsonify(menus + (bridge['menus']('children', parent_code) if bridge else []))
 
 
 # 사용자 검색 API (관리자용)
@@ -6089,6 +6098,7 @@ def api_access_logs_error_ips():
 install_roadmap(app, globals())  # 모든 기존 route/데코레이터/백업 함수가 준비된 후 연결합니다.
 install_strata(app, get_db_connection, login_required, check_menu_permission)  # Retired routes cannot reach an upstream model service.
 install_assistant(app, globals())  # Independent assistant/worker API; the retired browser gateway remains closed.
+install_mcp_bridge(app, globals())  # MCP 허브 브리지. MCP_BRIDGE_ENABLED 가 아니면 모든 경로 404.
 
 if __name__ == '__main__':
     try:
