@@ -2381,6 +2381,7 @@ def _run_database_restore_job(job_id):
                 live.commit()
             finally:
                 live.close()
+            revoke_mcp_hub_sessions()  # DB 복원으로 모든 세션이 무효화됐으므로 소유자 허브 세션도 폐기
             # DB 감사 로그에는 비밀번호·경로 없이 복원 성공 결과만 기록합니다.
             write_database_operation_audit('RESTORE_DATABASE', job['actor_login_id'], {
                 'job_id': job_id, 'result': result
@@ -2873,6 +2874,7 @@ def login_page():
             return jsonify(success=False, message='계정 상태가 변경되었습니다. 다시 로그인해 주세요.'), 409
         conn_update.commit()
         conn_update.close()
+        revoke_mcp_hub_sessions(user['UserId'])  # 새 로그인이 이전 SessionToken 을 교체했으므로 이전 세션의 허브 세션도 폐기
         session.clear()
         session['user'] = user_dict
         session['session_token'] = session_token
@@ -3045,8 +3047,29 @@ def logout():
             conn.close()
         if changed:
             log_audit(user['UserId'], user['LoginId'], 'LOGOUT', 'users', user['UserId'], None, None)
+        bridge = app.extensions.get('mcp_bridge')  # 로그아웃 직전 세션의 sid 로 그 허브 세션만 폐기(소유자만, 실패해도 로그아웃 진행)
+        if bridge:
+            bridge['revoke_hub_sessions'](user['UserId'], bridge['session_sid'](session['session_token']))
     session.clear()
     return redirect(url_for('login_page'))
+
+
+def revoke_mcp_hub_sessions(user_ids=None, exclude=None):
+    """
+    [역할]: SessionToken 을 교체·무효화한 뒤 MCP 허브의 해당 소유자 세션 전체 폐기를 요청합니다(Back-Channel 로그아웃).
+    [의존성 관계]: utils.mcp_bridge 의 revoke_hub_sessions. user_ids=None 이면 설정된 소유자(전체 사용자 대상 작업).
+    [변경 시 영향도]: 브리지가 없거나 대상에 소유자가 없으면 아무 것도 하지 않습니다. 허브 장애는 2초 timeout·경고 로그로 끝납니다.
+    """
+    bridge = app.extensions.get('mcp_bridge')
+    if not bridge:
+        return
+    if user_ids is None:
+        user_ids = [bridge['owner_id']()]
+    elif not isinstance(user_ids, (list, tuple, set)):
+        user_ids = [user_ids]
+    for user_id in user_ids:
+        if user_id is not None and str(user_id) != str(exclude):
+            bridge['revoke_hub_sessions'](user_id, None)
 
 
 @app.route('/portal')
@@ -4026,6 +4049,7 @@ def api_change_my_password():
     conn.commit()
     conn.close()
     session['session_token'] = new_session_token
+    revoke_mcp_hub_sessions(user['UserId'])  # 비밀번호 변경: 허브 세션 전체 폐기
     return jsonify({"success": True, "message": "비밀번호가 성공적으로 변경되었습니다."})
 
 @app.route('/api/users/withdraw', methods=['POST'])
@@ -4068,6 +4092,7 @@ def api_user_withdraw():
     session['user']['IsDeactivated'] = True
     session['user']['DeactivationDaysLeft'] = 30
     session['session_token'] = new_token
+    revoke_mcp_hub_sessions(user['UserId'])  # 탈퇴 신청(비활성화): 허브 세션 전체 폐기
 
     log_audit(user['UserId'], user['LoginId'], 'USER_WITHDRAW_REQUEST', 'users', user['UserId'], None, {"DeactivatedAt": now_str})
     return jsonify({"success": True, "message": "회원 탈퇴 신청이 완료되었습니다. 30일간의 비활성화 유예기간이 적용됩니다."})
@@ -4317,6 +4342,8 @@ def api_toggle_user_deactivation(target_user_id):
 
     conn.commit()
     conn.close()
+    if deactivate:
+        revoke_mcp_hub_sessions(target_user_id)  # 관리자 정지: 대상이 소유자면 허브 세션 전체 폐기
     return jsonify({"success": True, "message": msg})
 
 @app.route('/api/users/deactivate_selected', methods=['POST'])
@@ -4361,6 +4388,8 @@ def api_deactivate_selected_users():
 
     conn.commit()
     conn.close()
+    if deactivate:
+        revoke_mcp_hub_sessions(target_ids)  # 일괄 정지: 소유자가 포함되면 허브 세션 전체 폐기
     return jsonify({"success": True, "message": msg})
 
 @app.route('/api/users/<int:target_user_id>/role', methods=['PUT'])
@@ -4395,6 +4424,8 @@ def api_update_user_role(target_user_id):
 
     conn.commit()
     conn.close()
+    if new_role != old_role:
+        revoke_mcp_hub_sessions(target_user_id)  # 권한 변경: 대상이 소유자면 허브 세션 전체 폐기
     return jsonify({"success": True})
 
 @app.route('/api/users/<int:target_user_id>/reset_password', methods=['POST'])
@@ -4422,6 +4453,7 @@ def api_reset_user_password(target_user_id):
 
     conn.commit()
     conn.close()
+    revoke_mcp_hub_sessions(target_user_id)  # 관리자 비밀번호 초기화: 허브 세션 전체 폐기
     return jsonify({"success": True, "message": "비밀번호가 초기화되고 기존 세션이 만료되었습니다."})  # 응답에 비밀번호를 재노출하지 않습니다.
 
 # ------------------------------------------
@@ -4456,6 +4488,7 @@ def api_force_logout_all():
 
     conn.commit()
     conn.close()
+    revoke_mcp_hub_sessions(None, exclude=None if include_me else user['UserId'])  # 소유자 세션이 갱신됐으면 허브 세션 전체 폐기
 
     # 만약 본인 포함이면 현재 세션 정보의 토큰도 만료되게 하여 즉각 튕기게 함
     if include_me:
@@ -4490,6 +4523,7 @@ def api_force_logout_selected():
 
     conn.commit()
     conn.close()
+    revoke_mcp_hub_sessions(target_ids)  # 선택 강제 로그아웃: 소유자가 포함되면 허브 세션 전체 폐기
 
     # 혹시 선택 대상에 본인이 포함되어 있다면 현재 세션 clear
     if user['UserId'] in target_ids:
@@ -5809,6 +5843,7 @@ def api_reset_password_logic():
         return jsonify(success=False, message='계정 상태가 변경되었습니다. 다시 신청해 주세요.'), 400
     cursor.execute("UPDATE password_resets SET IsUsed=1 WHERE UserId=? AND IsUsed=0", (user['UserId'],))
     conn.commit()
+    revoke_mcp_hub_sessions(user['UserId'])  # 이메일 비밀번호 재설정: 허브 세션 전체 폐기
 
     log_audit(user['UserId'], 'System', 'RESET_PASSWORD', 'users', user['UserId'])
     conn.close()

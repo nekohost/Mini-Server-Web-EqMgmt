@@ -9,7 +9,8 @@
 - app.py 의 get_db_connection, login_required, csrf_required, log_audit (install 시 전달).
 - 설정(.env 또는 app.config): MCP_BRIDGE_ENABLED, MCP_OWNER_USER_ID, MCP_OWNER_LOGIN_ID,
   MCP_BRIDGE_CLIENT_ID, MCP_BRIDGE_CLIENT_SECRET, MCP_BRIDGE_REDIRECT_URI, MCP_HUB_URL,
-  MCP_HUB_INTERNAL_URL, MCP_AUDIT_TOKEN.
+  MCP_HUB_INTERNAL_URL, MCP_AUDIT_TOKEN, MCP_SESSION_REVOKE_TOKEN(세션 폐기 전용).
+- 세션 동기화: 코드 교환 응답의 sid(SessionToken 의 HMAC) 와 revoke_hub_sessions() 의 Back-Channel 로그아웃.
 [경계·영향]
 - 장비관리 SECRET_KEY·DB·세션 쿠키를 허브와 공유하지 않는다. 허브에는 1회용 코드 교환 결과
   (소유자 식별값)만 준다. 업무 DB에는 쓰지 않는다(코드는 프로세스 메모리에만 보관).
@@ -29,10 +30,13 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit, parse_qsl, unquote
 
-from flask import abort, jsonify, make_response, redirect, render_template, request, session
+from flask import abort, after_this_request, g, jsonify, make_response, redirect, render_template, request, session
 
 CODE_TTL = 60                 # 1회용 코드 유효 시간(초)
-RESUME_TTL = 300              # 로그인 전 인가 요청 보관 시간(초)
+RESUME_TTL = 600              # 로그인 전 인가 요청 보관 시간(초). 새 PC 로그인·비밀번호 확인 시간을 고려
+RESUME_EXPIRED_COOKIE = 'mcp_authorize_resume_issued'  # 복귀 요청이 있었다는 표시만(값 없음). 만료 안내용
+RESUME_NOTICE_TTL = 3600      # 만료 안내 표시 보관 시간(초)
+REVOKE_TIMEOUT = 2           # 허브 세션 폐기 호출 연결·읽기 timeout(초)
 RESUME_COOKIE = 'mcp_authorize_resume'
 TOKEN_RATE = (30, 60)         # 코드 교환: IP당 60초에 30회
 HUB_CONNECT_TIMEOUT, HUB_READ_TIMEOUT = 2, 5
@@ -64,6 +68,7 @@ class BridgeConfig:
         self.hub_url = str(get('MCP_HUB_URL', 'https://mcp.nekohost.org/dashboard')).strip()
         self.hub_internal_url = str(get('MCP_HUB_INTERNAL_URL')).strip().rstrip('/')
         self.audit_token = str(get('MCP_AUDIT_TOKEN')).strip()
+        self.revoke_token = str(get('MCP_SESSION_REVOKE_TOKEN')).strip()  # 세션 폐기 전용(감사 토큰과 분리)
 
 
 def _b64url_sha256(text):
@@ -105,11 +110,49 @@ def install_mcp_bridge(app, deps):
         """[역할] 코드 교환 시점에 세션 없이 소유자 계정 상태를 다시 확인한다."""
         conn = get_db_connection()
         try:
-            row = conn.execute("SELECT UserId, LoginId, Role, IsDeleted, IsDeactivated FROM users WHERE UserId=?", (cfg.owner_id,)).fetchone()
+            row = conn.execute("SELECT UserId, LoginId, Role, IsDeleted, IsDeactivated, SessionToken FROM users WHERE UserId=?",
+                               (cfg.owner_id,)).fetchone()
         finally:
             conn.close()
         ok = row and row['LoginId'] == cfg.owner_login and row['Role'] == 'admin' and row['IsDeleted'] == 'N' and row['IsDeactivated'] == 'N'
         return row if ok else None
+
+    def session_sid(session_token, cfg=None):
+        """[역할] mgmt 세션 식별값(sid)을 만든다. SessionToken 원문 대신 브리지 비밀 키의 HMAC-SHA256 hex 만 허브에 준다.
+        [반환] 토큰이나 키가 없으면 None.
+        """
+        cfg = cfg or config()
+        if not session_token or not cfg.client_secret:
+            return None
+        return hmac.new(cfg.client_secret.encode('utf-8'), str(session_token).encode('utf-8'), hashlib.sha256).hexdigest()
+
+    def revoke_hub_sessions(user_id, sid=None):
+        """[역할] 소유자 mgmt 세션이 끝나거나 바뀌면 허브 로컬 API 로 허브 세션 폐기를 요청한다(Back-Channel 로그아웃).
+        [의존성] MCP_HUB_INTERNAL_URL, MCP_SESSION_REVOKE_TOKEN, MCP_OWNER_USER_ID. sid=None 이면 그 사용자의 모든 허브 세션.
+        [영향] 2초 timeout. 실패해도 예외를 던지지 않고 경고만 남겨 로그아웃 등 mgmt 본래 동작을 막지 않는다.
+        [반환] 허브가 2xx 로 응답하면 True, 대상이 아니거나 실패하면 False.
+        """
+        try:
+            cfg = config()
+            uid = int(user_id)
+            if (cfg.owner_id is None or uid != cfg.owner_id or not cfg.hub_internal_url or not cfg.revoke_token
+                    or (sid is not None and not isinstance(sid, str))):
+                return False
+            result = hub_call(cfg, 'POST', '/api/v1/session/revoke', body={'user_id': uid, 'sid': sid},
+                              token=cfg.revoke_token, timeout=REVOKE_TIMEOUT, expect_json=False)
+            if not result[0]:
+                app.logger.warning('MCP hub session revoke failed: reason=%s status=%s', result[1], result[2])
+                return False
+            return True
+        except Exception as error:  # 장애 비전파: 어떤 오류도 호출자에게 올리지 않는다.
+            app.logger.warning('MCP hub session revoke skipped: %s', type(error).__name__)
+            return False
+
+    def clear_resume(response):
+        """[역할] 로그인 복귀 쿠키와 만료 안내 표시를 함께 지운다."""
+        response.delete_cookie(RESUME_COOKIE, path='/')
+        response.delete_cookie(RESUME_EXPIRED_COOKIE, path='/')
+        return response
 
     def authorize_params(cfg, args):
         """[역할] 인가 요청 파라미터를 고정 설정과 대조한다. 실패 시 None (리디렉션하지 않음)."""
@@ -138,8 +181,12 @@ def install_mcp_bridge(app, deps):
             return make_response('잘못된 인가 요청입니다.', 400)
         if not (session.get('user') or {}).get('UserId') or not session.get('session_token'):
             response = redirect('/login')
+            secure = app.config.get('SESSION_COOKIE_SECURE', True)
             response.set_cookie(RESUME_COOKIE, urlencode(params), max_age=RESUME_TTL, path='/', httponly=True,
-                                secure=app.config.get('SESSION_COOKIE_SECURE', True), samesite='Lax')
+                                secure=secure, samesite='Lax')
+            # 복귀 요청이 만료돼 포털에 남았을 때 안내하기 위한 표시(인가 값은 담지 않는다).
+            response.set_cookie(RESUME_EXPIRED_COOKIE, '1', max_age=RESUME_NOTICE_TTL, path='/', httponly=True,
+                                secure=secure, samesite='Lax')
             return response
         row = owner_row(cfg)
         if row is None:
@@ -152,12 +199,12 @@ def install_mcp_bridge(app, deps):
                 return make_response('잠시 후 다시 시도해 주세요.', 429)
             codes[code] = {'exp': now + CODE_TTL, 'client_id': cfg.client_id, 'redirect_uri': cfg.redirect_uri,
                            'challenge': params['code_challenge'], 'user_id': row['UserId'], 'login_id': row['LoginId'],
-                           'auth_time': int(now)}
+                           'auth_time': int(now), 'sid': session_sid(row['SessionToken'], cfg)}
         log_audit(row['UserId'], row['LoginId'], 'MCP_AUTHORIZE_CODE_ISSUED', 'users', row['UserId'], None, {'ClientId': cfg.client_id})
         response = redirect(cfg.redirect_uri + '?' + urlencode({'code': code, 'state': params['state']}))
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        response.delete_cookie(RESUME_COOKIE, path='/')
+        clear_resume(response)
         return response
 
     def token_error(error, status=400):
@@ -217,9 +264,14 @@ def install_mcp_bridge(app, deps):
         if row is None or row['UserId'] != item['user_id']:
             log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'owner_inactive'})
             return token_error('invalid_grant')
+        sid = session_sid(row['SessionToken'], cfg)
+        if not sid or not item.get('sid') or not hmac.compare_digest(sid, item['sid']):
+            # 코드 발급 뒤 60초 안에 로그아웃·재로그인 등으로 mgmt 세션이 바뀌면 교환하지 않는다.
+            log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'session_changed'})
+            return token_error('invalid_grant')
         log_audit(row['UserId'], row['LoginId'], 'MCP_TOKEN_EXCHANGED', 'users', row['UserId'], None, {'ClientId': client_id})
         response = jsonify(sub='eqmgmt-user:%d' % row['UserId'], user_id=row['UserId'], login_id=row['LoginId'],
-                           auth_time=item['auth_time'], amr=['pwd'])
+                           auth_time=item['auth_time'], amr=['pwd'], sid=sid)
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Pragma'] = 'no-cache'
         return response
@@ -228,16 +280,18 @@ def install_mcp_bridge(app, deps):
         """[역할] 로그인 직후 /portal 에서 보관한 인가 요청을 이어 간다. app.py portal_page 에서 호출한다.
         [반환] 이어 갈 응답 또는 None. 쿠키는 어느 경우든 지운다.
         """
-        raw = request.cookies.get(RESUME_COOKIE)
-        if not raw:
+        raw, issued = request.cookies.get(RESUME_COOKIE), request.cookies.get(RESUME_EXPIRED_COOKIE)
+        if not raw and not issued:
             return None
         cfg = config()
-        params = authorize_params(cfg, dict(parse_qsl(raw))) if cfg.enabled else None
-        response = redirect('/auth/mcp/authorize?' + urlencode(params)) if params and owner_row(cfg) is not None else None
-        if response is None:
-            return None
-        response.delete_cookie(RESUME_COOKIE, path='/')
-        return response
+        owner = owner_row(cfg) is not None
+        params = authorize_params(cfg, dict(parse_qsl(raw))) if raw and cfg.enabled else None
+        if owner and params:
+            return clear_resume(redirect('/auth/mcp/authorize?' + urlencode(params)))
+        if owner:
+            g.mcp_resume_expired = True  # 소유자가 복귀 요청을 놓친 경우에만 포털 상단 안내(비소유자에게는 허브를 노출하지 않음)
+        after_this_request(clear_resume)  # 비소유자·만료·무효 요청은 이 포털 응답에서 즉시 지운다.
+        return None
 
     def owner_menus(kind, parent=None):
         """[역할] 소유자 세션일 때만 메뉴 카드 1개를 추가로 돌려준다(menus 테이블은 건드리지 않음)."""
@@ -270,11 +324,13 @@ def install_mcp_bridge(app, deps):
         # csrf_token 은 app.py 의 기존 context processor 가 세션 토큰으로 주입한다.
         return render_template('mcp_logs.html', user=session['user'])
 
-    def hub_call(cfg, method, path, query=None, body=None):
-        """[역할] 허브 내부 로그 API 를 짧은 timeout 으로 호출한다.
-        [반환] (True, dict) 또는 (False, reason, status). 예외를 밖으로 던지지 않는다(장애 비전파).
+    def hub_call(cfg, method, path, query=None, body=None, token=None, timeout=None, expect_json=True):
+        """[역할] 허브 내부 API 를 짧은 timeout 으로 호출한다. 기본은 로그 API(감사 토큰), 세션 폐기는 전용 토큰을 넘긴다.
+        [반환] (True, dict) 또는 (False, reason, status). expect_json=False 이면 2xx 만으로 (True, {}).
+               예외를 밖으로 던지지 않는다(장애 비전파).
         """
-        if not cfg.hub_internal_url or not cfg.audit_token:
+        token = cfg.audit_token if token is None else token
+        if not cfg.hub_internal_url or not token:
             return False, 'config', None
         parts = urlsplit(cfg.hub_internal_url)
         if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
@@ -282,14 +338,14 @@ def install_mcp_bridge(app, deps):
         conn_class = http.client.HTTPSConnection if parts.scheme == 'https' else http.client.HTTPConnection
         target = (parts.path or '') + path + ('?' + urlencode(query) if query else '')
         payload = json.dumps(body).encode('utf-8') if body is not None else None
-        conn = conn_class(parts.hostname, parts.port, timeout=HUB_CONNECT_TIMEOUT)
+        conn = conn_class(parts.hostname, parts.port, timeout=timeout or HUB_CONNECT_TIMEOUT)
         try:
             try:
                 conn.connect()
             except (OSError, http.client.HTTPException):
                 return False, 'connect', None
-            conn.sock.settimeout(HUB_READ_TIMEOUT)
-            headers = {'Authorization': 'Bearer ' + cfg.audit_token, 'Accept': 'application/json'}
+            conn.sock.settimeout(timeout or HUB_READ_TIMEOUT)
+            headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
             if payload is not None:
                 headers['Content-Type'] = 'application/json'
             conn.request(method, target, body=payload, headers=headers)
@@ -299,6 +355,8 @@ def install_mcp_bridge(app, deps):
                 return False, 'format', response.status
             if not 200 <= response.status < 300:
                 return False, 'status', response.status
+            if not expect_json:
+                return True, {}
             value = json.loads(data.decode('utf-8'))
             return (True, value) if isinstance(value, dict) else (False, 'format', response.status)
         except (TimeoutError, OSError):
@@ -379,5 +437,12 @@ def install_mcp_bridge(app, deps):
                   {'RequestId': request_id, 'All': everything, 'Before': before})
         return hub_response(hub_call(cfg, 'POST', '/api/v1/audit/purge', body={'request_id': request_id, 'before': before, 'all': everything}))
 
-    app.extensions['mcp_bridge'] = {'menus': owner_menus, 'resume': resume_authorize, 'config': config}
+    @app.context_processor
+    def mcp_resume_notice():
+        """[역할] 포털 템플릿에 '허브 로그인 요청 만료' 안내 여부만 넘긴다(resume_authorize 가 소유자일 때만 설정)."""
+        return {'mcp_resume_expired': bool(g.get('mcp_resume_expired'))}
+
+    app.extensions['mcp_bridge'] = {'menus': owner_menus, 'resume': resume_authorize, 'config': config,
+                                    'session_sid': session_sid, 'revoke_hub_sessions': revoke_hub_sessions,
+                                    'owner_id': lambda: config().owner_id}
     return app.extensions['mcp_bridge']

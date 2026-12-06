@@ -11,6 +11,12 @@
 {% block container_class %}max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-8{% endblock %}
 
 {% block content %}
+{% if mcp_resume_expired %}
+<!-- MCP 허브 로그인 복귀 요청이 만료돼 포털에 남은 소유자에게만 표시(utils/mcp_bridge.py resume_authorize) -->
+<div id="mcpResumeExpired" class="mb-4 rounded border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100" role="status">
+    MCP 허브 로그인 요청이 만료되었습니다. <a href="/mcp/dashboard" class="font-semibold underline">허브로 다시 이동</a>
+</div>
+{% endif %}
 <!-- 대시보드 요약 위젯 영역 -->
 <div id="dashboardWidget" class="edge-metric-grid mb-4 grid grid-cols-2 gap-3 hidden" role="group" aria-label="장비 현황">
     <!-- JS 동적 렌더링 -->

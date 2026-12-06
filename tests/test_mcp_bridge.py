@@ -6,19 +6,21 @@
 import ast
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import threading
 import time
+import types
 import unittest
 from contextlib import closing
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from flask import jsonify, request, session
+from flask import jsonify, make_response, redirect, render_template_string, request, session, url_for
 
 from assistant_fixture_tests import AssistantTests, PROJECT
 from utils.mcp_bridge import install_mcp_bridge
@@ -26,6 +28,11 @@ from utils.mcp_bridge import install_mcp_bridge
 REDIRECT = 'https://mcp.nekohost.org/auth/eqmgmt/callback'
 SECRET = 'synthetic-bridge-client-secret-0123456789'
 AUDIT_TOKEN = 'synthetic-audit-token-0123456789'
+REVOKE_TOKEN = 'synthetic-session-revoke-token-0123456789'
+
+
+def sid_of(token):
+    return hmac.new(SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()
 
 
 def pkce():
@@ -73,6 +80,8 @@ class FakeHub:
                     rid = body['request_id']
                     hub.purged.setdefault(rid, 2 if not hub.purged else 0)
                     return self.reply(200, {'deleted': hub.purged[rid]})
+                if path == '/api/v1/session/revoke':
+                    return self.reply(200, {'revoked': 1})
                 return self.reply(404, {})
 
             def do_GET(self):
@@ -113,7 +122,7 @@ class McpBridgeTests(unittest.TestCase):
         self.app.config.update(MCP_BRIDGE_ENABLED='true', MCP_OWNER_USER_ID='1', MCP_OWNER_LOGIN_ID='fixture-1',
                                MCP_BRIDGE_CLIENT_ID='mcp-hub', MCP_BRIDGE_CLIENT_SECRET=SECRET, MCP_BRIDGE_REDIRECT_URI=REDIRECT,
                                MCP_HUB_URL='https://mcp.nekohost.org/dashboard', MCP_HUB_INTERNAL_URL=self.hub.url,
-                               MCP_AUDIT_TOKEN=AUDIT_TOKEN, SESSION_COOKIE_SECURE=False)
+                               MCP_AUDIT_TOKEN=AUDIT_TOKEN, MCP_SESSION_REVOKE_TOKEN=REVOKE_TOKEN, SESSION_COOKIE_SECURE=False)
         self.bridge_audit = []
         self.bridge = install_mcp_bridge(self.app, {'get_db_connection': self.connect, 'login_required': login_namespace['login_required'],
                                                     'csrf_required': namespace['csrf_required'],
@@ -122,10 +131,35 @@ class McpBridgeTests(unittest.TestCase):
 
         @self.app.get('/portal-resume-fixture')
         def portal_resume_fixture():
-            return bridge['resume']() or 'portal'
+            # 실제 portal.html 대신 같은 context processor 값만 렌더링한다.
+            return bridge['resume']() or render_template_string('portal:{{ mcp_resume_expired }}')
+
+        @self.app.get('/resume-marker-fixture')
+        def resume_marker_fixture():
+            """[역할] 복귀 쿠키(600초)는 만료되고 안내 표시(3600초)만 남은 상태를 만든다."""
+            response = make_response('marker')
+            response.set_cookie('mcp_authorize_resume_issued', '1', max_age=3600, path='/', httponly=True)
+            return response
+
+        # 실제 app.py 의 logout·revoke_mcp_hub_sessions 를 추출해 브리지와 함께 실행한다(기존 /logout fixture 와 충돌하지 않게 별도 경로).
+        names = {'logout', 'revoke_mcp_hub_sessions'}
+        real = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in real}, names)
+        fake_app = types.SimpleNamespace(route=lambda *a, **k: (lambda f: f), extensions=self.app.extensions)
+        self.real_audit = Mock()
+        self.real = dict(app=fake_app, request=request, session=session, jsonify=jsonify, redirect=redirect, url_for=url_for,
+                         get_db_connection=self.connect, log_audit=self.real_audit)
+        exec(compile(ast.Module(body=real, type_ignores=[]), 'real-logout-fixture', 'exec'), self.real)
+        self.app.add_url_rule('/real-logout', 'real_logout', self.real['logout'], methods=['POST'])
 
         self.client = self.app.test_client()
         self.login(2)
+
+    def revoke_calls(self):
+        return [c for c in self.hub.calls if urlsplit(c['path']).path == '/api/v1/session/revoke']
+
+    def set_cookies(self, response):
+        return [v for k, v in response.headers.items() if k.lower() == 'set-cookie']
 
     def authorize(self, challenge, **overrides):
         params = {'client_id': 'mcp-hub', 'redirect_uri': REDIRECT, 'state': secrets.token_urlsafe(32),
@@ -203,6 +237,9 @@ class McpBridgeTests(unittest.TestCase):
         value = response.get_json()
         self.assertEqual((value['sub'], value['user_id'], value['login_id'], value['amr']), ('eqmgmt-user:1', 1, 'fixture-1', ['pwd']))
         self.assertIsInstance(value['auth_time'], int)
+        self.assertEqual(set(value), {'sub', 'user_id', 'login_id', 'auth_time', 'amr', 'sid'})
+        self.assertEqual(value['sid'], sid_of('token-1'))  # SessionToken 의 HMAC-SHA256 hex
+        self.assertNotIn('token-1', response.get_data(as_text=True))  # 원문 SessionToken 미노출
         self.assertEqual(self.exchange(code, verifier).status_code, 400)  # reuse
         code, verifier = self.issue_code()
         with patch('utils.mcp_bridge.time.time', return_value=time.time() + 61):
@@ -229,7 +266,7 @@ class McpBridgeTests(unittest.TestCase):
         final = self.client.get(resumed.headers['Location'])
         self.assertEqual(final.status_code, 302)
         self.assertEqual(parse_qs(urlsplit(final.headers['Location']).query)['state'], [params['state']])
-        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal')
+        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal:False')  # 성공 후 안내 없음
 
     def test_owner_menu_dashboard_and_log_page(self):
         self.login(1)
@@ -272,3 +309,111 @@ class McpBridgeTests(unittest.TestCase):
         self.assertEqual([c['body']['request_id'] for c in self.hub.calls if c['body']], [body['request_id']] * 2)
         for bad in ({**body, 'all': False}, {**body, 'before': 5}, {**body, 'request_id': 'x'}, {**body, 'extra': 1}):
             self.assertEqual(self.client.post('/api/admin/mcp/audit/purge', json=bad, headers=self.headers).status_code, 400, bad)
+
+    def test_code_is_not_exchanged_after_mgmt_session_changes(self):
+        code, verifier = self.issue_code()
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE users SET SessionToken='relogged-in' WHERE UserId=1")  # 코드 발급 뒤 재로그인·로그아웃
+        self.assertEqual(self.exchange(code, verifier).get_json(), {'error': 'invalid_grant'})
+        self.assertEqual(self.bridge_audit[-1][-1], {'reason': 'session_changed'})
+
+    def test_revoke_hub_sessions_contract_and_failure_isolation(self):
+        revoke = self.bridge['revoke_hub_sessions']
+        self.assertTrue(revoke(1, 'abc'))
+        call = self.revoke_calls()[-1]
+        self.assertEqual((call['method'], call['auth'], call['body']), ('POST', 'Bearer ' + REVOKE_TOKEN, {'user_id': 1, 'sid': 'abc'}))
+        self.assertTrue(revoke('1'))
+        self.assertEqual(self.revoke_calls()[-1]['body'], {'user_id': 1, 'sid': None})  # 그 사용자의 모든 허브 세션
+        before = len(self.revoke_calls())
+        for args in ((2,), (None,), ('x',), (1, 123)):  # 비소유자·잘못된 값은 호출하지 않는다
+            self.assertFalse(revoke(*args), args)
+        self.app.config['MCP_SESSION_REVOKE_TOKEN'] = ''
+        self.assertFalse(revoke(1))  # 전용 토큰이 없으면 감사 토큰으로 대신 보내지 않는다
+        self.assertEqual(len(self.revoke_calls()), before)
+        self.app.config['MCP_SESSION_REVOKE_TOKEN'] = REVOKE_TOKEN
+        with self.assertLogs(self.app.logger, 'WARNING'):
+            self.hub.mode = 'error'
+            self.assertFalse(revoke(1))
+            self.hub.mode = 'slow'
+            started = time.monotonic()
+            self.assertFalse(revoke(1))
+            self.assertLess(time.monotonic() - started, 3)  # 2초 timeout
+            self.hub.mode = 'ok'
+            self.app.config['MCP_HUB_INTERNAL_URL'] = 'http://127.0.0.1:1'
+            self.assertFalse(revoke(1))
+        self.app.config['MCP_HUB_INTERNAL_URL'] = self.hub.url
+
+    def test_real_logout_revokes_only_that_hub_session_and_survives_hub_failure(self):
+        self.login(1)
+        response = self.client.post('/real-logout', headers=self.headers)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.revoke_calls()[-1]['body'], {'user_id': 1, 'sid': sid_of('token-1')})
+        with closing(self.connect()) as db:
+            self.assertIsNone(db.execute('SELECT SessionToken FROM users WHERE UserId=1').fetchone()[0])
+            db.execute("UPDATE users SET SessionToken='token-1' WHERE UserId=1")
+            db.commit()
+        self.login(1)
+        self.hub.mode = 'error'
+        with self.assertLogs(self.app.logger, 'WARNING'):
+            self.assertEqual(self.client.post('/real-logout', headers=self.headers).status_code, 302)  # 허브 장애에도 로그아웃
+        with self.client.session_transaction() as current:
+            self.assertNotIn('user', current)
+        self.hub.mode = 'ok'
+        before = len(self.revoke_calls())
+        self.login(2)
+        self.assertEqual(self.client.post('/real-logout', headers=self.headers).status_code, 302)
+        self.assertEqual(len(self.revoke_calls()), before)  # 비소유자 로그아웃은 허브에 알리지 않는다
+
+    def test_session_invalidation_helper_targets_owner_only(self):
+        helper = self.real['revoke_mcp_hub_sessions']
+        before = len(self.revoke_calls())
+        helper([2, 3])
+        helper(None, exclude=1)  # 전체 강제 로그아웃(본인=소유자 제외)
+        helper(2)
+        self.assertEqual(len(self.revoke_calls()), before)
+        helper([2, 1])
+        helper()  # DB 복원 등 전체 무효화
+        helper(None, exclude=2)
+        self.assertEqual([c['body'] for c in self.revoke_calls()[before:]], [{'user_id': 1, 'sid': None}] * 3)
+
+    def test_resume_cookie_lifetime_non_owner_cleanup_and_expired_notice(self):
+        with self.client.session_transaction() as current:
+            current.clear()
+        _, challenge = pkce()
+        response, _ = self.authorize(challenge)
+        cookies = self.set_cookies(response)
+        self.assertTrue(any(c.startswith('mcp_authorize_resume=') and 'Max-Age=600' in c for c in cookies), cookies)
+        self.assertTrue(any(c.startswith('mcp_authorize_resume_issued=1') for c in cookies), cookies)
+        self.login(2)  # 비소유자 로그인
+        portal = self.client.get('/portal-resume-fixture')
+        self.assertEqual(portal.get_data(as_text=True), 'portal:False')  # 비소유자에게는 허브 안내 없음
+        cleared = self.set_cookies(portal)
+        for name in ('mcp_authorize_resume=', 'mcp_authorize_resume_issued='):
+            self.assertTrue(any(c.startswith(name) and 'Expires=Thu, 01 Jan 1970' in c for c in cleared), (name, cleared))
+        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal:False')
+        # 복귀 쿠키가 만료되고 표시만 남은 소유자: 한 번만 안내
+        self.client.get('/resume-marker-fixture')
+        self.login(1)
+        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal:True')
+        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal:False')
+        # 복귀 요청 값이 더는 유효하지 않은 경우(설정 변경 등)도 안내
+        with self.client.session_transaction() as current:
+            current.clear()
+        self.authorize(challenge)
+        self.app.config['MCP_BRIDGE_REDIRECT_URI'] = 'https://mcp.nekohost.org/changed'
+        self.login(1)
+        self.assertEqual(self.client.get('/portal-resume-fixture').get_data(as_text=True), 'portal:True')
+        self.app.config['MCP_BRIDGE_REDIRECT_URI'] = REDIRECT
+
+    def test_portal_template_renders_notice_only_when_flagged(self):
+        # 격리 실행기는 후보 템플릿을 CANDIDATE_ASSETS 로 넘긴다(서버 checkout 의 구버전을 읽지 않음).
+        template = (globals().get('CANDIDATE_ASSETS') or {}).get('templates/portal.html') or \
+            (PROJECT / 'templates' / 'portal.html').read_text(encoding='utf-8-sig')
+        start = template.index('{% if mcp_resume_expired %}')
+        block = template[start:template.index('{% endif %}', start) + len('{% endif %}')]
+        with self.app.test_request_context():
+            self.assertEqual(render_template_string(block, mcp_resume_expired=False).strip(), '')
+            html = render_template_string(block, mcp_resume_expired=True)
+        self.assertIn('MCP 허브 로그인 요청이 만료되었습니다.', html)
+        self.assertIn('href="/mcp/dashboard"', html)
+        self.assertIn('허브로 다시 이동', html)
