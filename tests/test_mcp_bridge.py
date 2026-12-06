@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -81,6 +82,14 @@ class FakeHub:
                     rid = body['request_id']
                     hub.purged.setdefault(rid, 2 if not hub.purged else 0)
                     return self.reply(200, {'deleted': hub.purged[rid]})
+                if path == '/api/v1/audit/usage':
+                    month = parse_qs(urlsplit(self.path).query).get('month', [''])[0]
+                    return self.reply(200, {'month': month, 'timezone': 'Asia/Seoul', 'tracking_since': '2026-12-01', 'total_calls': 5,
+                                            'accounts': [{'owner_sub': 'eqmgmt-user:1', 'login_id': 'fixture-1', 'tool_calls': 5,
+                                                          'succeeded': 4, 'failed': 1, 'unknown': 0,
+                                                          'by_tool': [{'tool': 'read_file', 'calls': 3}],
+                                                          'by_device': [{'device_uid': '00000000-0000-4000-8000-000000000001',
+                                                                         'device': 'PC', 'calls': 5}]}]})
                 if path == '/api/v1/session/revoke':
                     return self.reply(200, {'revoked': 1})
                 return self.reply(404, {})
@@ -425,12 +434,71 @@ class McpBridgeTests(unittest.TestCase):
                 if isinstance(call, ast.Call) and getattr(call.func, 'id', '') == 'revoke_mcp_hub_sessions':
                     calls.setdefault(function.name, []).append({k.arg: getattr(k.value, 'value', None) for k in call.keywords})
         keep = {name for name, found in calls.items() if any('revoke_oauth' in kw for kw in found)}
-        self.assertEqual(keep, {'login_page'})
+        self.assertEqual(keep, {'login_page', 'api_change_my_password'})
         self.assertEqual(calls['login_page'], [{'revoke_oauth': False}])
+        # 본인 비밀번호 변경은 요청 본문의 revoke_ai_connectors(기본 false, 불리언만)를 그대로 넘긴다.
+        change = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == 'api_change_my_password')
+        call = next(c for c in ast.walk(change) if isinstance(c, ast.Call) and getattr(c.func, 'id', '') == 'revoke_mcp_hub_sessions')
+        self.assertEqual([(k.arg, getattr(k.value, 'id', None)) for k in call.keywords], [('revoke_oauth', 'revoke_ai_connectors')])
+        body = ast.get_source_segment(globals().get('SOURCE_APP') or (PROJECT / 'app.py').read_text(encoding='utf-8-sig'), change)
+        self.assertIn("data.get('revoke_ai_connectors', False)", body)
+        self.assertIn('type(revoke_ai_connectors) is not bool', body)
         for name in ('api_change_my_password', 'api_user_withdraw', 'api_toggle_user_deactivation', 'api_deactivate_selected_users',
                      'api_update_user_role', 'api_update_user_mcp_access', 'api_reset_user_password', 'api_force_logout_all',
                      'api_force_logout_selected', 'api_delete_selected_users', 'api_reset_password_logic', '_run_database_restore_job'):
             self.assertIn(name, calls)  # 권한 회수 지점은 모두 기본값(revoke_oauth=true 또는 scope:all)
+
+    def test_usage_relay_scope_month_and_failure(self):
+        from datetime import datetime, timedelta, timezone
+        self.set_mcp(3, True)
+        self.login_as(3)  # 일반 허용 관리자: 본인 owner_sub 강제, 브라우저 값 무시
+        value = self.client.get('/api/admin/mcp/audit/usage?month=2026-11&owner_sub=eqmgmt-user:1').get_json()
+        self.assertEqual((value['success'], value['data']['total_calls'], value['data']['month']), (True, 5, '2026-11'))
+        self.assertEqual(self.hub.calls[-1]['auth'], 'Bearer ' + AUDIT_TOKEN)
+        self.assertEqual(self.hub_query(), {'month': ['2026-11'], 'owner_sub': ['eqmgmt-user:3']})
+        self.client.get('/api/admin/mcp/audit/usage')  # 생략하면 현재 KST 월
+        self.assertEqual(self.hub_query()['month'], [datetime.now(timezone(timedelta(hours=9))).strftime('%Y-%m')])
+        before = len(self.hub.calls)
+        for bad in ('2026-13', '2026-00', '2026-1', '26-01', '2026-01\n', '2026-01-01', 'x'):
+            self.assertEqual(self.client.get('/api/admin/mcp/audit/usage', query_string={'month': bad}).status_code, 400, repr(bad))
+        self.assertEqual(len(self.hub.calls), before)  # 잘못된 월은 허브로 보내지 않는다
+        self.login(1)  # 최고 권한자: 기본 전체, 선택 계정 필터
+        self.client.get('/api/admin/mcp/audit/usage?month=2026-12')
+        self.assertEqual(self.hub_query(), {'month': ['2026-12']})
+        self.client.get('/api/admin/mcp/audit/usage?month=2026-12&owner_sub=eqmgmt-user:3')
+        self.assertEqual(self.hub_query()['owner_sub'], ['eqmgmt-user:3'])
+        self.assertEqual(self.client.get('/api/admin/mcp/audit/usage?owner_sub=bad').status_code, 400)
+        self.hub.mode = 'error'
+        response = self.client.get('/api/admin/mcp/audit/usage')
+        self.assertEqual((response.status_code, response.get_json()['message']), (502, '수집 불가'))
+        self.hub.mode = 'ok'
+        self.login(2)  # MCP 비허용 계정
+        self.assertEqual(self.client.get('/api/admin/mcp/audit/usage').status_code, 404)
+
+    def test_logs_page_uses_admin_center_parent_and_shared_theme(self):
+        self.login(1)
+        page = self.client.get('/admin/mcp/logs').get_data(as_text=True)
+        template = (globals().get('CANDIDATE_ASSETS') or {}).get('templates/mcp_logs.html') or \
+            (PROJECT / 'templates' / 'mcp_logs.html').read_text(encoding='utf-8-sig')
+        self.assertIn('{% block parent_menu_url %}/admin_center{% endblock %}', template)
+        self.assertIn('{% block parent_menu_name %}관리자 센터{% endblock %}', template)
+        self.assertNotIn('← 관리자 센터', template)
+        if 'parent-menu-link' in page:  # 실제 프레임으로 렌더링된 경우 상위 메뉴가 관리자센터를 가리킨다
+            self.assertRegex(page, r'id="parent-menu-link" href="/admin_center"')
+        for control in ('mcp-account', 'mcp-month', 'mcp-kind'):
+            tag = re.search(r'<select id="%s" class="([^"]+)"' % control, page)
+            self.assertIsNotNone(tag, control)
+            for token in ('app-toolbar-control', 'dark:bg-slate-700/50', 'dark:text-white', 'dark:border-slate-600'):
+                self.assertIn(token, tag.group(1), (control, token))
+        self.assertIn('class="app-toolbar"', page)
+        self.assertRegex(page, r'<dialog id="mcp-dialog"[^>]*dark:bg-slate-800')
+        self.assertIn('id="mcp-usage-section"', page)  # 최고 권한자 전용 계정별 사용량 표
+        css = (globals().get('CANDIDATE_ASSETS') or {}).get('static/css/components.css') or \
+            (PROJECT / 'static' / 'css' / 'components.css').read_text(encoding='utf-8-sig')
+        self.assertIn('.dark select { color-scheme: dark; }', css)
+        self.set_mcp(3, True)
+        self.login_as(3)
+        self.assertNotIn('id="mcp-usage-section"', self.client.get('/admin/mcp/logs').get_data(as_text=True))
 
     def test_mcp_enabled_admin_has_isolated_access_and_toggle_off_blocks(self):
         self.login_as(3)

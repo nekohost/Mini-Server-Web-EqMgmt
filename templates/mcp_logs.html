@@ -1,36 +1,79 @@
 {% extends 'miniserver_frame.html' %}
 {% block title %}MCP 로그 · 장비관리{% endblock %}
 {% block page_title %}MCP 로그{% endblock %}
+{% block parent_menu_url %}/admin_center{% endblock %}
+{% block parent_menu_name %}관리자 센터{% endblock %}
 {% block content %}
-<!-- [역할] 소유자 전용 MCP 허브 로그 조회·정리 화면. [의존성] /api/admin/mcp/audit/* (허브 내부 API 중계), CSRF.
+{% set control_class = 'app-toolbar-control w-full bg-slate-50 dark:bg-slate-700/50 border border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white text-sm rounded-lg p-2.5 focus:ring-2 focus:ring-brand-500 focus:border-brand-500' %}
+{% set label_class = 'block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1' %}
+{% set button_class = 'app-toolbar-control bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 text-sm font-medium rounded-lg px-4 py-2.5 transition-colors' %}
+<!-- [역할] MCP 허브 로그·월간 사용량 조회와 정리 화면(MCP 허용 관리자 전용).
+     [의존성] /api/admin/mcp/audit/* (허브 내부 API 중계), CSRF, 공용 app-toolbar·카드·표 클래스(접근 로그·보안 감사 로그와 동일).
      [영향] 허브 장애 시 "수집 불가"만 표시하고 장비관리의 다른 기능에는 영향을 주지 않는다. -->
-<section id="mcp-logs" class="max-w-6xl mx-auto" data-csrf="{{ csrf_token }}">
-  <a href="/admin_center" class="underline">← 관리자 센터</a>
-  <p class="my-3 text-sm text-slate-600 dark:text-slate-300">MCP 허브가 기록한 호출 로그입니다. 원본은 허브에 저장되며, 이 화면은 허브 내부 API를 통해 조회·정리만 합니다.
+<section id="mcp-logs" data-csrf="{{ csrf_token }}">
+  <p class="mb-4 text-sm text-slate-600 dark:text-slate-300">MCP 허브가 기록한 호출 로그입니다. 원본은 허브에 저장되며, 이 화면은 허브 내부 API를 통해 조회·정리만 합니다.
     {% if is_super_admin %}최고 권한 관리자는 전체 계정의 로그를 보고 계정별로 거를 수 있습니다.{% else %}내 계정의 로그만 표시됩니다.{% endif %}</p>
-  <div id="mcp-summary" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-4" aria-live="polite"></div>
-  <div class="flex flex-wrap gap-2 items-end mb-3">
-    {% if is_super_admin %}
-    <!-- 계정별 필터: 값은 서버가 만든 owner_sub 만 사용(브리지가 형식을 다시 검증) -->
-    <label class="flex flex-col text-sm">계정<select id="mcp-account" class="border rounded px-2 py-1"><option value="">전체</option>{% for account in mcp_accounts %}<option value="{{ account.owner_sub }}">{{ account.login_id }}</option>{% endfor %}</select></label>
-    {% endif %}
-    <label class="flex flex-col text-sm">종류<select id="mcp-kind" class="border rounded px-2 py-1"><option value="">전체</option><option value="tool_call">도구 호출</option><option value="oauth">OAuth</option><option value="device">기기</option></select></label>
-    <button type="button" id="mcp-reload" class="border rounded px-3 py-1">새로고침</button>
-    <button type="button" id="mcp-purge" class="border rounded px-3 py-1 text-red-700">{% if is_super_admin %}표시 범위 로그 정리{% else %}내 로그 정리{% endif %}</button>
+
+  <div class="edge-filter-region bg-white dark:bg-slate-800 rounded-xl p-5 shadow-sm border border-slate-200 dark:border-slate-700 mb-6">
+    <div class="app-toolbar">
+      {% if is_super_admin %}
+      <!-- 계정별 필터: 값은 서버가 만든 owner_sub 만 사용(브리지가 형식을 다시 검증) -->
+      <div class="app-toolbar-field">
+        <label for="mcp-account" class="{{ label_class }}">계정</label>
+        <select id="mcp-account" class="{{ control_class }}"><option value="">전체</option>{% for account in mcp_accounts %}<option value="{{ account.owner_sub }}">{{ account.login_id }}</option>{% endfor %}</select>
+      </div>
+      {% endif %}
+      <div class="app-toolbar-field">
+        <label for="mcp-month" class="{{ label_class }}">사용량 월</label>
+        <select id="mcp-month" class="{{ control_class }}"></select>
+      </div>
+      <div class="app-toolbar-field">
+        <label for="mcp-kind" class="{{ label_class }}">종류</label>
+        <select id="mcp-kind" class="{{ control_class }}"><option value="">전체</option><option value="tool_call">도구 호출</option><option value="oauth">OAuth</option><option value="device">기기</option></select>
+      </div>
+      <div class="app-toolbar-group app-toolbar-buttons">
+        <button type="button" id="mcp-reload" class="{{ button_class }}">새로고침</button>
+        <button type="button" id="mcp-purge" class="app-toolbar-control bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-sm font-medium rounded-lg px-4 py-2.5 transition-colors">{% if is_super_admin %}표시 범위 로그 정리{% else %}내 로그 정리{% endif %}</button>
+      </div>
+    </div>
   </div>
-  <p id="mcp-status" role="status" class="text-sm mb-2"></p>
-  <div class="overflow-x-auto">
-    <table class="w-full text-sm" id="mcp-events">
-      <thead><tr><th class="text-left p-2">시각</th><th class="text-left p-2">종류</th><th class="text-left p-2">클라이언트</th><th class="text-left p-2">기기</th><th class="text-left p-2">도구</th><th class="text-left p-2">요약</th><th class="text-left p-2">종료</th><th class="text-left p-2">IP</th></tr></thead>
-      <tbody></tbody>
+
+  <div id="mcp-summary" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-6" aria-live="polite"></div>
+
+  {% if is_super_admin %}
+  <!-- 최고 권한 관리자가 '전체'를 볼 때만 계정별 월간 사용량 표를 채운다(mcp_logs.js). -->
+  <section id="mcp-usage-section" class="mb-6" hidden aria-labelledby="mcp-usage-title">
+    <h2 id="mcp-usage-title" class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-2">계정별 월간 도구 호출</h2>
+    <div class="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-x-auto shadow-sm">
+      <table id="mcp-usage" class="w-full text-left text-xs sm:text-sm">
+        <thead class="bg-slate-100 dark:bg-slate-700/50 text-slate-700 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 font-semibold">
+          <tr><th class="py-3 px-4">계정</th><th class="py-3 px-4">호출 수</th><th class="py-3 px-4">성공 / 실패 / 미상</th><th class="py-3 px-4">상위 도구</th></tr>
+        </thead>
+        <tbody class="divide-y divide-slate-200 dark:divide-slate-700 text-slate-700 dark:text-slate-200"></tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  <p id="mcp-status" role="status" class="text-sm mb-2 text-slate-600 dark:text-slate-300"></p>
+  <div class="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-x-auto shadow-sm">
+    <table class="w-full text-left text-xs sm:text-sm" id="mcp-events">
+      <thead class="bg-slate-100 dark:bg-slate-700/50 text-slate-700 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 font-semibold">
+        <tr><th class="py-3 px-4">시각</th><th class="py-3 px-4">종류</th><th class="py-3 px-4">클라이언트</th><th class="py-3 px-4">기기</th><th class="py-3 px-4">도구</th><th class="py-3 px-4">요약</th><th class="py-3 px-4">종료</th><th class="py-3 px-4">IP</th></tr>
+      </thead>
+      <tbody class="divide-y divide-slate-200 dark:divide-slate-700 text-slate-700 dark:text-slate-200"></tbody>
     </table>
   </div>
-  <button type="button" id="mcp-more" class="border rounded px-3 py-1 mt-3" hidden>더 보기</button>
-  <dialog id="mcp-dialog" aria-labelledby="mcp-dialog-title">
-    <form method="dialog" class="p-4">
-      <h2 id="mcp-dialog-title" class="font-bold mb-2">MCP 로그 전체 정리</h2>
-      <p id="mcp-dialog-message" class="mb-4">{% if is_super_admin %}현재 선택한 계정 범위(전체 선택 시 모든 계정)의 MCP 로그를 삭제합니다.{% else %}내 계정의 MCP 로그를 모두 삭제합니다.{% endif %} 되돌릴 수 없습니다. 계속할까요?</p>
-      <div class="flex justify-end gap-2"><button value="cancel" class="border rounded px-3 py-1">취소</button><button value="accept" class="border rounded px-3 py-1 text-red-700">정리</button></div>
+  <button type="button" id="mcp-more" class="{{ button_class }} mt-3" hidden>더 보기</button>
+
+  <dialog id="mcp-dialog" aria-labelledby="mcp-dialog-title" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xl backdrop:bg-slate-900/50">
+    <form method="dialog" class="p-5 max-w-md">
+      <h2 id="mcp-dialog-title" class="text-lg font-bold mb-2">MCP 로그 정리</h2>
+      <p id="mcp-dialog-message" class="mb-4 text-sm">{% if is_super_admin %}현재 선택한 계정 범위(전체 선택 시 모든 계정)의 MCP 로그를 삭제합니다.{% else %}내 계정의 MCP 로그를 모두 삭제합니다.{% endif %} 되돌릴 수 없습니다. 계속할까요?</p>
+      <div class="flex justify-end gap-2">
+        <button value="cancel" class="{{ button_class }}">취소</button>
+        <button value="accept" class="app-toolbar-control bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold rounded-lg px-4 py-2.5">정리</button>
+      </div>
     </form>
   </dialog>
 </section>

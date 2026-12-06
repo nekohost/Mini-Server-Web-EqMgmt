@@ -4,7 +4,8 @@
 - MCP 허용 관리자(최고 권한 관리자 MCP_OWNER_* 1명 + users.McpEnabled=1 인 활성 관리자)의 장비관리 로그인으로
   MCP 허브 로그인을 위임하는 최소 OAuth 형태의 브리지(GET /auth/mcp/authorize, POST /auth/mcp/token).
 - 관리자센터 MCP 카드(/mcp/dashboard → 허브 대시보드, /admin/mcp/logs)와 MCP 로그 조회·정리
-  (/api/admin/mcp/audit/*). 일반 허용 관리자는 본인 로그만, 최고 권한 관리자는 전체 + 계정별 필터(owner_sub).
+  (/api/admin/mcp/audit/*, 월간 도구 호출 사용량 /usage 포함). 일반 허용 관리자는 본인 로그만,
+  최고 권한 관리자는 전체 + 계정별 필터(owner_sub).
 [의존성]
 - app.py 의 get_db_connection, login_required, csrf_required, log_audit (install 시 전달).
 - 설정(.env 또는 app.config): MCP_BRIDGE_ENABLED, MCP_OWNER_USER_ID, MCP_OWNER_LOGIN_ID,
@@ -18,6 +19,7 @@
 - 허브 로그 API 장애는 이 화면의 "수집 불가" 표시로만 끝나며 장비관리의 다른 기능에 전파되지 않는다.
 """
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import http.client
@@ -47,6 +49,8 @@ _KINDS = {'tool_call', 'oauth', 'device'}
 
 
 _OWNER_SUB = re.compile(r'^eqmgmt-user:[1-9][0-9]{0,11}$')  # 허브 감사 로그 소유자 식별값(토큰 응답 sub 와 같은 형식)
+_MONTH = re.compile(r'^\d{4}-(0[1-9]|1[0-2])$')  # 월간 사용량 조회 월(YYYY-MM)
+_KST = timezone(timedelta(hours=9), 'Asia/Seoul')
 
 
 def owner_sub(user_id):
@@ -453,7 +457,7 @@ def install_mcp_bridge(app, deps):
         requested = request.args.get('owner_sub', '') if requested is None else requested
         if requested in ('', None):
             return cfg, row, None
-        if not isinstance(requested, str) or not _OWNER_SUB.match(requested):
+        if not isinstance(requested, str) or not _OWNER_SUB.fullmatch(requested):
             abort(400)
         return cfg, row, requested
 
@@ -499,6 +503,21 @@ def install_mcp_bridge(app, deps):
         cfg, _, scope = audit_scope()
         since = bounded_int('since', 0, 10 ** 11)
         return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/ips', scoped({'since': since} if since is not None else None, scope)))
+
+    @app.get('/api/admin/mcp/audit/usage')
+    @login_required
+    def mcp_audit_usage():
+        """[역할] 허브의 월간 도구 호출 사용량(GET /api/v1/audit/usage)을 중계한다.
+        [범위] audit_scope() 그대로: 일반 허용 관리자는 본인 owner_sub 강제, 최고 권한 관리자는 전체 또는 선택 계정.
+        [입력] month=YYYY-MM(01~12)만 허용, 생략하면 현재 KST 월. 그 밖의 파라미터는 전달하지 않는다.
+        """
+        cfg, _, scope = audit_scope()
+        month = request.args.get('month', '')
+        if month == '':
+            month = datetime.now(_KST).strftime('%Y-%m')
+        elif not _MONTH.fullmatch(month):
+            abort(400)
+        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/usage', scoped({'month': month}, scope)))
 
     @app.post('/api/admin/mcp/audit/purge')
     @login_required

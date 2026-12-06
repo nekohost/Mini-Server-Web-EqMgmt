@@ -73,6 +73,9 @@ class SuperAdminHttpTests(unittest.TestCase):
         self.module = fixture_app(Path(temp.name))
         self.addCleanup(self.module.on_app_exit)
         self.headers = HEADERS
+        # 접근 로그 배경 기록기와 요청 처리가 동시에 쓰므로 test_admin_accounts 와 같이 WAL 을 먼저 켠다.
+        with closing(self.db()) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
         with closing(self.db()) as db, db:
             for uid, role in ((41203, 'admin'), (41204, 'user')):
                 db.execute("""INSERT OR IGNORE INTO users(UserId,LoginId,Password,Role,SessionToken,IsDeleted,IsDeactivated,CreatedAt)
@@ -161,6 +164,36 @@ class SuperAdminHttpTests(unittest.TestCase):
                                 headers=h).status_code, 201)
         self.assertEqual(s.post('/api/system/force_logout/all', json={'include_me': False}, headers=h).status_code, 200)
         self.revoke_all.assert_called_once_with()
+
+    def test_own_password_change_keeps_ai_connectors_unless_requested(self):
+        from werkzeug.security import generate_password_hash
+        password = 'Fixture9!current'
+        with closing(self.db()) as db, db:
+            db.execute('UPDATE users SET Password=? WHERE UserId=41203', (generate_password_hash(password),))
+
+        def change(new, **extra):
+            response = self.admin.post('/api/change_password', headers=self.headers,
+                                       json=dict({'current_password': password, 'new_password': new}, **extra))
+            return response
+
+        self.assertEqual(change('Fixture9!rotated1', revoke_ai_connectors='yes').status_code, 400)  # 불리언만 허용
+        self.revoke.assert_not_called()
+        response = change('Fixture9!rotated1')  # 기본: 정기 변경 → 브라우저 세션만, AI 커넥터 유지
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.revoke.assert_called_once_with(41203, None, revoke_oauth=False, force=False)
+        password = 'Fixture9!rotated1'
+        self.revoke.reset_mock()
+        response = change('Fixture9!rotated2', revoke_ai_connectors=True)  # 탈취 의심: OAuth 까지 폐기
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.revoke.assert_called_once_with(41203, None, revoke_oauth=True, force=False)
+        # 관리자 초기화는 여전히 OAuth 까지 폐기
+        self.revoke.reset_mock()
+        self.assertEqual(self.super.post('/api/users/41204/reset_password', json={'temp_password': 'Fixture9!temporary'},
+                                         headers=self.headers).status_code, 200)
+        self.revoke.assert_called_once_with(41204, None, revoke_oauth=True, force=False)
+        page = self.admin.get('/mypage').get_data(as_text=True)
+        self.assertIn('id="revoke_ai_connectors"', page)
+        self.assertIn('연결된 AI 커넥터도 모두 해제 (탈취가 의심될 때)', page)
 
     def test_mcp_toggle_and_demotion_revoke_oauth(self):
         s, h = self.super, self.headers

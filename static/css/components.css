@@ -6,6 +6,7 @@
 .app-button:focus-visible { outline: 2px solid #0284c7; outline-offset: 2px; } /* 키보드 포커스를 유지합니다. */
 .dark .app-button { background: #1e293b; color: #e2e8f0; border-color: #475569; } /* 다크 화면 대비를 유지합니다. */
 .dark .app-button-primary { background: #2563eb; color: #fff; border-color: #3b82f6; } /* 주요 버튼의 의미를 유지합니다. */
+.dark select { color-scheme: dark; } /* 다크 화면의 네이티브 드롭다운 목록도 어두운 색으로 그립니다. */
 .equipment-name-cell { white-space: normal; min-width: 12rem; max-width: 24rem; } /* 긴 장비명이 배지를 옆으로 밀지 않게 합니다. */
 .equipment-name { overflow-wrap: anywhere; } /* 지나치게 긴 이름도 표를 과도하게 늘리지 않습니다. */
 .equipment-badges { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; margin-top: .375rem; } /* 이름 아래에 고정 순서로 배치합니다. */

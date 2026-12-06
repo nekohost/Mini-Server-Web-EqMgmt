@@ -4069,6 +4069,10 @@ def api_change_my_password():
     data = request.json
     current_pw = data.get('current_password')
     new_pw = data.get('new_password')
+    # 정기 변경은 브라우저 세션만 폐기하고 AI 커넥터(OAuth)는 유지. 탈취가 의심되면 사용자가 체크해 OAuth 까지 폐기.
+    revoke_ai_connectors = data.get('revoke_ai_connectors', False)
+    if type(revoke_ai_connectors) is not bool:
+        return jsonify(success=False, message='AI 커넥터 해제 여부를 확인해 주세요.'), 400
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4094,7 +4098,8 @@ def api_change_my_password():
     conn.commit()
     conn.close()
     session['session_token'] = new_session_token
-    revoke_mcp_hub_sessions(user['UserId'])  # 비밀번호 변경: 허브 세션 전체 폐기
+    # 본인 비밀번호 변경: 허브 브라우저 세션은 항상 폐기, OAuth 는 사용자가 선택한 경우에만(기본 유지)
+    revoke_mcp_hub_sessions(user['UserId'], revoke_oauth=revoke_ai_connectors)
     return jsonify({"success": True, "message": "비밀번호가 성공적으로 변경되었습니다."})
 
 @app.route('/api/users/withdraw', methods=['POST'])
