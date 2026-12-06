@@ -40,7 +40,8 @@ from utils.roadmap_auth import email_verification_proof, matches_email_verificat
 from utils.admin_accounts import account_creator, create_account
 from utils.http_security import client_ip, legacy_audit_payloads, password_reset_origin, referrer_path
 from utils import access_log_cleanup, http_audit_queue
-from utils.mcp_bridge import install_mcp_bridge  # 소유자 전용 MCP 로그인 위임·로그 중계(독립 모듈)
+from utils.mcp_bridge import install_mcp_bridge  # 허용 관리자 전용 MCP 로그인 위임·로그 중계(독립 모듈)
+from utils import super_admin  # 최고 권한 관리자 판정·관리자 계정 보호 정책
 from utils.strata_integration import install_strata, visible_portal_menus  # Retired UI tombstones and legacy-menu suppression only.
 from utils.ai_assistant import install_assistant, visible_assistant_menus  # 독립 사용자 AI·내부 큐·서버 권한 경계.
 
@@ -1520,6 +1521,20 @@ def migrate_users_session_token():
 
 migrate_users_session_token()
 
+
+def migrate_users_mcp_access():
+    """
+    [역할]: 계정별 MCP 허브 사용 허용 필드(users.McpEnabled, 기본 0=차단)를 무중단으로 추가합니다.
+    [의존성 관계]: utils.super_admin.ensure_mcp_column, users 테이블
+    [변경 시 영향도]: 기존 행은 모두 차단으로 시작합니다. 최고 권한 관리자는 이 값과 무관하게 항상 허용됩니다.
+    """
+    with closing(get_db_connection()) as conn, conn:
+        if super_admin.ensure_mcp_column(conn):
+            print("[Migration] users 테이블에 McpEnabled 컬럼이 추가되었습니다.")
+
+
+migrate_users_mcp_access()
+
 def migrate_users_soft_delete():
     """
     [역할]: 비활성화 및 탈퇴 유예 관련 필드를 DB에 추가합니다.
@@ -2381,7 +2396,7 @@ def _run_database_restore_job(job_id):
                 live.commit()
             finally:
                 live.close()
-            revoke_mcp_hub_sessions()  # DB 복원으로 모든 세션이 무효화됐으므로 소유자 허브 세션도 폐기
+            revoke_mcp_hub_sessions(all_users=True)  # DB 복원으로 모든 세션이 무효화됐으므로 허브 세션·OAuth 전체 폐기
             # DB 감사 로그에는 비밀번호·경로 없이 복원 성공 결과만 기록합니다.
             write_database_operation_audit('RESTORE_DATABASE', job['actor_login_id'], {
                 'job_id': job_id, 'result': result
@@ -2650,6 +2665,9 @@ def api_start_database_restore():
     [의존성 관계]: DATABASE_CANDIDATES, DATABASE_RESTORE_LOCK, run_database_restore_job()
     [변경 시 영향도]: 운영 DB 전체 교체와 모든 로그인 세션 만료에 영향을 줍니다.
     """
+    denied = super_admin_denial(super_only=True)  # DB 복원은 최고 권한 관리자 전용(다른 관리자 계정 구성이 통째로 바뀜)
+    if denied:
+        return denied
     data = request.get_json(silent=True)
     admin_user, error_message = validate_maintenance_admin_request(data, DATABASE_RESTORE_CONFIRMATION)
     if error_message:
@@ -2874,7 +2892,8 @@ def login_page():
             return jsonify(success=False, message='계정 상태가 변경되었습니다. 다시 로그인해 주세요.'), 409
         conn_update.commit()
         conn_update.close()
-        revoke_mcp_hub_sessions(user['UserId'])  # 새 로그인이 이전 SessionToken 을 교체했으므로 이전 세션의 허브 세션도 폐기
+        # 일반 재로그인: 이전 SessionToken 교체 → 허브 브라우저 세션만 폐기, AI 커넥터 OAuth 는 유지(revoke_oauth=false)
+        revoke_mcp_hub_sessions(user['UserId'], revoke_oauth=False)
         session.clear()
         session['user'] = user_dict
         session['session_token'] = session_token
@@ -3047,29 +3066,52 @@ def logout():
             conn.close()
         if changed:
             log_audit(user['UserId'], user['LoginId'], 'LOGOUT', 'users', user['UserId'], None, None)
-        bridge = app.extensions.get('mcp_bridge')  # 로그아웃 직전 세션의 sid 로 그 허브 세션만 폐기(소유자만, 실패해도 로그아웃 진행)
+        bridge = app.extensions.get('mcp_bridge')  # 로그아웃 직전 세션의 sid 로 그 허브 세션만 폐기(MCP 대상만, 실패해도 로그아웃 진행)
         if bridge:
             bridge['revoke_hub_sessions'](user['UserId'], bridge['session_sid'](session['session_token']))
     session.clear()
     return redirect(url_for('login_page'))
 
 
-def revoke_mcp_hub_sessions(user_ids=None, exclude=None):
+def revoke_mcp_hub_sessions(user_ids=(), *, all_users=False, force=False, revoke_oauth=True):
     """
-    [역할]: SessionToken 을 교체·무효화한 뒤 MCP 허브의 해당 소유자 세션 전체 폐기를 요청합니다(Back-Channel 로그아웃).
-    [의존성 관계]: utils.mcp_bridge 의 revoke_hub_sessions. user_ids=None 이면 설정된 소유자(전체 사용자 대상 작업).
-    [변경 시 영향도]: 브리지가 없거나 대상에 소유자가 없으면 아무 것도 하지 않습니다. 허브 장애는 2초 timeout·경고 로그로 끝납니다.
+    [역할]: SessionToken 교체·권한 회수 뒤 MCP 허브 세션을 폐기합니다(Back-Channel). 기본은 OAuth 토큰까지(revoke_oauth=true).
+    [의존성 관계]: utils.mcp_bridge 의 revoke_hub_sessions / revoke_all_hub_sessions.
+                   all_users=True 는 {"scope":"all"}(전체 강제 로그아웃·DB 복원). force=True 는 이미 관리자가 아니게 된 계정(강등·삭제·MCP 차단)도 보냄.
+                   revoke_oauth=False 는 일반 재로그인 전용: 브라우저 세션만 끊고 AI 커넥터 OAuth 토큰은 유지합니다.
+    [변경 시 영향도]: 브리지가 없으면 아무 것도 하지 않습니다. 허브 장애는 2초 timeout·경고 로그로 끝나며 호출자 동작을 막지 않습니다.
     """
     bridge = app.extensions.get('mcp_bridge')
     if not bridge:
         return
-    if user_ids is None:
-        user_ids = [bridge['owner_id']()]
-    elif not isinstance(user_ids, (list, tuple, set)):
+    if all_users:
+        bridge['revoke_all_hub_sessions']()
+        return
+    if not isinstance(user_ids, (list, tuple, set)):
         user_ids = [user_ids]
     for user_id in user_ids:
-        if user_id is not None and str(user_id) != str(exclude):
-            bridge['revoke_hub_sessions'](user_id, None)
+        if user_id is not None:
+            bridge['revoke_hub_sessions'](user_id, None, revoke_oauth=bool(revoke_oauth), force=force)
+
+
+def super_admin_denial(target_ids=(), *, super_only=False, protect_super=False):
+    """
+    [역할]: 최고 권한 관리자 정책 위반이면 403 응답을, 허용이면 None 을 돌려줍니다(요청자는 DB 로 다시 확인).
+    [의존성 관계]: utils.super_admin.denial, 현재 세션의 UserId·session_token.
+    [변경 시 영향도]: 관리자 대상 작업과 시스템 전체 작업의 허용 범위를 정합니다. 최고 권한 관리자 미설정 배포는 기존 동작.
+    """
+    user = session.get('user') or {}
+    with closing(get_db_connection()) as conn:
+        reason = super_admin.denial(conn, app.config, user.get('UserId'), session.get('session_token'), target_ids,
+                                    super_only=super_only, protect_super=protect_super)
+    return (jsonify(success=False, message=reason), 403) if reason else None
+
+
+def current_is_super_admin():
+    """[역할]: 현재 세션이 최고 권한 관리자인지 DB 로 다시 확인합니다. 미설정 배포에서는 False."""
+    user = session.get('user') or {}
+    with closing(get_db_connection()) as conn:
+        return super_admin.is_super_admin(conn, app.config, user.get('UserId'), session.get('session_token'))
 
 
 @app.route('/portal')
@@ -3275,7 +3317,10 @@ def users_management_page():
     user = session['user']
     with closing(get_db_connection()) as conn:
         can_create_user = account_creator(conn, user['UserId'], session['session_token']) is not None
-    return render_template('users_management.html', user=user, can_create_user=can_create_user)
+        # 관리자 계정 생성 선택지는 최고 권한 관리자에게만(미설정 배포는 기존 동작). 서버도 생성 시 다시 확인한다.
+        can_create_admin = super_admin.denial(conn, app.config, user['UserId'], session['session_token'], super_only=True) is None
+    return render_template('users_management.html', user=user, can_create_user=can_create_user,
+                           can_create_admin=can_create_admin)
 
 @app.route('/dashboard')
 @login_required
@@ -4267,8 +4312,11 @@ def api_create_user():
     request.max_content_length = 65536
     try:
         with closing(get_db_connection()) as conn:
-            user_id = create_account(conn, session['user']['UserId'], session['session_token'],
-                                     request.get_json(silent=True), log_audit)
+            actor_id, actor_token = session['user']['UserId'], session['session_token']
+            # 관리자 계정 생성은 최고 권한 관리자만(쓰기 잠금 안에서 다시 확인). 미설정 배포는 기존 동작.
+            user_id = create_account(conn, actor_id, actor_token, request.get_json(silent=True), log_audit,
+                                     can_create_admin=lambda c: super_admin.denial(c, app.config, actor_id, actor_token,
+                                                                                   super_only=True) is None)
     except sqlite3.Error:
         app.logger.error('관리자 계정 생성 트랜잭션을 완료하지 못했습니다.')
         return jsonify(success=False, message='계정을 생성하지 못했습니다. 다시 시도해 주세요.'), 500
@@ -4289,9 +4337,12 @@ def api_get_users():
 
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT UserId, LoginId, Name, NickName, Role, CreatedAt, IsDeactivated, DeactivatedAt, IsDeleted, DeletedAt FROM users ORDER BY UserId DESC")
+    cursor.execute("SELECT UserId, LoginId, Name, NickName, Role, CreatedAt, IsDeactivated, DeactivatedAt, IsDeleted, DeletedAt, "
+                   "COALESCE(McpEnabled, 0) AS McpEnabled FROM users ORDER BY UserId DESC")
     rows = cursor.fetchall()
+    viewer_is_super = super_admin.is_super_admin(conn, app.config, user['UserId'], session.get('session_token'))
     conn.close()
+    owner_id, _ = super_admin.identity(app.config)
 
     result = []
     for row in rows:
@@ -4301,9 +4352,12 @@ def api_get_users():
             continue
         user_dict['Status'] = eval_res['status']
         user_dict['DaysLeft'] = eval_res.get('days_left', 0)
+        user_dict['IsSuperAdmin'] = owner_id is not None and user_dict['UserId'] == owner_id
         result.append(user_dict)
 
-    return jsonify({"success": True, "data": result})
+    # 화면은 이 값으로 관리자 대상 버튼을 숨기거나 막는다(실제 차단은 각 API 가 다시 확인).
+    viewer = {'is_super_admin': viewer_is_super, 'policy_enabled': owner_id is not None}
+    return jsonify({"success": True, "data": result, "viewer": viewer})
 
 @app.route('/api/users/<int:target_user_id>/toggle_deactivation', methods=['POST'])
 @login_required
@@ -4319,6 +4373,9 @@ def api_toggle_user_deactivation(target_user_id):
         return jsonify({"success": False, "message": "권한이 없습니다."}), 403
 
     deactivate = request.json.get('deactivate', True)
+    denied = super_admin_denial([target_user_id], protect_super=bool(deactivate))  # 관리자 대상은 최고 권한자만, 최고 권한자 정지 불가
+    if denied:
+        return denied
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4343,7 +4400,7 @@ def api_toggle_user_deactivation(target_user_id):
     conn.commit()
     conn.close()
     if deactivate:
-        revoke_mcp_hub_sessions(target_user_id)  # 관리자 정지: 대상이 소유자면 허브 세션 전체 폐기
+        revoke_mcp_hub_sessions(target_user_id)  # 관리자 정지: 허브 세션·OAuth 폐기
     return jsonify({"success": True, "message": msg})
 
 @app.route('/api/users/deactivate_selected', methods=['POST'])
@@ -4364,6 +4421,9 @@ def api_deactivate_selected_users():
 
     if not target_ids or not isinstance(target_ids, list):
         return jsonify({"success": False, "message": "대상을 선택해주세요."}), 400
+    denied = super_admin_denial(target_ids, protect_super=bool(deactivate))  # 관리자 포함 시 최고 권한자만, 최고 권한자 정지 불가
+    if denied:
+        return denied
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4389,7 +4449,7 @@ def api_deactivate_selected_users():
     conn.commit()
     conn.close()
     if deactivate:
-        revoke_mcp_hub_sessions(target_ids)  # 일괄 정지: 소유자가 포함되면 허브 세션 전체 폐기
+        revoke_mcp_hub_sessions(target_ids)  # 일괄 정지: 허브 세션·OAuth 폐기
     return jsonify({"success": True, "message": msg})
 
 @app.route('/api/users/<int:target_user_id>/role', methods=['PUT'])
@@ -4419,14 +4479,62 @@ def api_update_user_role(target_user_id):
         return jsonify({"success": False, "message": "사용자를 찾을 수 없습니다."}), 404
 
     old_role = target['Role']
-    cursor.execute("UPDATE users SET Role = ? WHERE UserId = ?", (new_role, target_user_id))
+    conn.close()
+    # 관리자 승격·강등은 최고 권한 관리자만, 최고 권한 관리자 자신의 강등은 불가.
+    denied = super_admin_denial([target_user_id], super_only=new_role != old_role, protect_super=new_role != 'admin')
+    if denied:
+        return denied
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    demoted = old_role == 'admin' and new_role != 'admin'
+    if demoted:  # 강등되면 MCP 허용도 함께 해제한다(다시 승격돼도 최고 권한자가 별도로 허용해야 함).
+        cursor.execute("UPDATE users SET Role = ?, McpEnabled = 0 WHERE UserId = ?", (new_role, target_user_id))
+    else:
+        cursor.execute("UPDATE users SET Role = ? WHERE UserId = ?", (new_role, target_user_id))
     audit_lineup_change(conn, 'UPDATE_ROLE', target_user_id, {"Role": old_role}, {"Role": new_role}, table='users')
 
     conn.commit()
     conn.close()
-    if new_role != old_role:
-        revoke_mcp_hub_sessions(target_user_id)  # 권한 변경: 대상이 소유자면 허브 세션 전체 폐기
+    if demoted:
+        revoke_mcp_hub_sessions(target_user_id, force=True)  # 관리자 강등: 허브 세션·OAuth 즉시 폐기
     return jsonify({"success": True})
+
+
+@app.route('/api/users/<int:target_user_id>/mcp_access', methods=['PUT'])
+@login_required
+@csrf_required
+def api_update_user_mcp_access(target_user_id):
+    """
+    [역할] 최고 권한 관리자가 관리자 계정별 MCP 허브 사용을 허용·차단합니다(users.McpEnabled).
+    [의존성 관계] utils.super_admin, users 테이블, MCP 브리지 백채널 폐기
+    [변경 시 영향도] 차단하면 그 계정의 MCP 메뉴·로그인 위임이 즉시 막히고 허브 세션·OAuth 토큰이 폐기됩니다.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
+        return jsonify(success=False, message='enabled 값(true/false)만 보낼 수 있습니다.'), 400
+    if not super_admin.configured(app.config):
+        return jsonify(success=False, message='최고 권한 관리자가 설정되지 않아 MCP 허용을 바꿀 수 없습니다.'), 409
+    denied = super_admin_denial(super_only=True)
+    if denied:
+        return denied
+    owner_id, _ = super_admin.identity(app.config)
+    if target_user_id == owner_id:
+        return jsonify(success=False, message='최고 권한 관리자는 항상 MCP 를 사용할 수 있습니다.'), 400
+    enabled = data['enabled']
+    with closing(get_db_connection()) as conn:
+        target = conn.execute("SELECT Role, IsDeleted, IsDeactivated, COALESCE(McpEnabled,0) AS McpEnabled FROM users WHERE UserId=?",
+                              (target_user_id,)).fetchone()
+        if not target:
+            return jsonify(success=False, message='사용자를 찾을 수 없습니다.'), 404
+        if enabled and (target['Role'] != 'admin' or target['IsDeleted'] != 'N' or target['IsDeactivated'] != 'N'):
+            return jsonify(success=False, message='활성 관리자 계정에만 MCP 사용을 허용할 수 있습니다.'), 400
+        conn.execute('UPDATE users SET McpEnabled=? WHERE UserId=?', (1 if enabled else 0, target_user_id))
+        audit_lineup_change(conn, 'UPDATE_MCP_ACCESS', target_user_id, {'McpEnabled': target['McpEnabled']},
+                            {'McpEnabled': 1 if enabled else 0}, table='users')
+        conn.commit()
+    if not enabled:
+        revoke_mcp_hub_sessions(target_user_id, force=True)  # MCP 차단: 허브 세션·OAuth 즉시 폐기
+    return jsonify(success=True, McpEnabled=enabled)
 
 @app.route('/api/users/<int:target_user_id>/reset_password', methods=['POST'])
 @login_required
@@ -4441,6 +4549,10 @@ def api_reset_user_password(target_user_id):
     if user['Role'] != 'admin':
         return jsonify({"success": False, "message": "권한이 없습니다."}), 403
 
+    denied = super_admin_denial([target_user_id])  # 관리자 계정 초기화는 최고 권한 관리자만
+    if denied:
+        return denied
+
     # 임시 비밀번호는 관리자가 지정할 수 있도록 하거나 고정 '1234'
     temp_pw = g.roadmap_payload['temp_password']  # 공통 신규 비밀번호 규칙을 통과한 명시 입력만 받습니다.
     hashed_pw = generate_password_hash(temp_pw)
@@ -4453,7 +4565,7 @@ def api_reset_user_password(target_user_id):
 
     conn.commit()
     conn.close()
-    revoke_mcp_hub_sessions(target_user_id)  # 관리자 비밀번호 초기화: 허브 세션 전체 폐기
+    revoke_mcp_hub_sessions(target_user_id)  # 관리자 비밀번호 초기화: 허브 세션·OAuth 폐기
     return jsonify({"success": True, "message": "비밀번호가 초기화되고 기존 세션이 만료되었습니다."})  # 응답에 비밀번호를 재노출하지 않습니다.
 
 # ------------------------------------------
@@ -4473,11 +4585,17 @@ def api_force_logout_all():
         return jsonify({"success": False, "message": "권한이 없습니다."}), 403
 
     include_me = request.json.get('include_me', False)
+    # 최고 권한 관리자 정책이 켜진 배포에서 일반 관리자는 일반 사용자 세션만 만료할 수 있다(관리자·본인 제외).
+    users_only = super_admin.configured(app.config) and not current_is_super_admin()
 
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    if include_me:
+    if users_only:
+        include_me = False
+        cursor.execute("UPDATE users SET SessionToken = hex(randomblob(16)) WHERE Role != 'admin'")
+        audit_lineup_change(conn, 'FORCE_LOGOUT_ALL', None, None, {"IncludeMe": False, "UsersOnly": True}, table='users')
+    elif include_me:
         # 모든 유저의 세션 갱신 (본인 포함)
         cursor.execute("UPDATE users SET SessionToken = hex(randomblob(16))")
         audit_lineup_change(conn, 'FORCE_LOGOUT_ALL', None, None, {"IncludeMe": True}, table='users')
@@ -4488,7 +4606,8 @@ def api_force_logout_all():
 
     conn.commit()
     conn.close()
-    revoke_mcp_hub_sessions(None, exclude=None if include_me else user['UserId'])  # 소유자 세션이 갱신됐으면 허브 세션 전체 폐기
+    if not users_only:
+        revoke_mcp_hub_sessions(all_users=True)  # 전체 강제 로그아웃: {"scope":"all","revoke_oauth":true}
 
     # 만약 본인 포함이면 현재 세션 정보의 토큰도 만료되게 하여 즉각 튕기게 함
     if include_me:
@@ -4512,6 +4631,9 @@ def api_force_logout_selected():
     target_ids = request.json.get('user_ids', [])
     if not target_ids or not isinstance(target_ids, list):
         return jsonify({"success": False, "message": "대상 유저가 지정되지 않았습니다."}), 400
+    denied = super_admin_denial(target_ids)  # 관리자가 포함되면 최고 권한 관리자만
+    if denied:
+        return denied
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4523,7 +4645,7 @@ def api_force_logout_selected():
 
     conn.commit()
     conn.close()
-    revoke_mcp_hub_sessions(target_ids)  # 선택 강제 로그아웃: 소유자가 포함되면 허브 세션 전체 폐기
+    revoke_mcp_hub_sessions(target_ids)  # 선택 강제 로그아웃: 허브 세션·OAuth 폐기
 
     # 혹시 선택 대상에 본인이 포함되어 있다면 현재 세션 clear
     if user['UserId'] in target_ids:
@@ -4550,6 +4672,9 @@ def api_delete_selected_users():
     target_ids = request.json.get('user_ids', [])
     if not target_ids or not isinstance(target_ids, list):
         return jsonify({"success": False, "message": "삭제할 대상을 선택해주세요."}), 400
+    denied = super_admin_denial(target_ids, protect_super=True)  # 관리자 삭제는 최고 권한자만, 최고 권한자 삭제 불가
+    if denied:
+        return denied
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -4583,6 +4708,7 @@ def api_delete_selected_users():
 
     conn.commit()
     conn.close()
+    revoke_mcp_hub_sessions(deleted_ids, force=True)  # 계정 삭제: 행이 사라졌으므로 대상 판정 없이 허브 세션·OAuth 폐기
 
     # 만약 본인이 삭제 대상에 포함되어 있다면 세션 파기
     if user['UserId'] in deleted_ids:
@@ -5389,6 +5515,9 @@ def update_permissions():
     user = session['user']
     if user['Role'] != 'admin':
         return jsonify({"error": "관리자만 접근할 수 있습니다."}), 403
+    denied = super_admin_denial(super_only=True)  # 역할별 메뉴 권한은 최고 권한 관리자 전용(관리자 권한 범위 우회 방지)
+    if denied:
+        return denied
 
     data = request.json
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')

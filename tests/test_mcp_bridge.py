@@ -24,6 +24,7 @@ from flask import jsonify, make_response, redirect, render_template_string, requ
 
 from assistant_fixture_tests import AssistantTests, PROJECT
 from utils.mcp_bridge import install_mcp_bridge
+from utils.super_admin import ensure_mcp_column
 
 REDIRECT = 'https://mcp.nekohost.org/auth/eqmgmt/callback'
 SECRET = 'synthetic-bridge-client-secret-0123456789'
@@ -152,8 +153,36 @@ class McpBridgeTests(unittest.TestCase):
         exec(compile(ast.Module(body=real, type_ignores=[]), 'real-logout-fixture', 'exec'), self.real)
         self.app.add_url_rule('/real-logout', 'real_logout', self.real['logout'], methods=['POST'])
 
+        # 계정별 MCP 허용(users.McpEnabled) 컬럼과 일반 관리자 계정 3번(기본 차단)을 준비한다.
+        with closing(self.connect()) as db, db:
+            ensure_mcp_column(db)
+            db.execute("UPDATE users SET Role='admin' WHERE UserId=3")
+
         self.client = self.app.test_client()
         self.login(2)
+
+    def login_as(self, uid, role='admin'):
+        """[역할] 1번 외 관리자 계정의 합성 로그인(AssistantTests.login 은 1번만 admin 으로 만든다)."""
+        with self.client.session_transaction() as current:
+            current.clear()
+            current.permanent = True
+            current['user'] = {'UserId': uid, 'LoginId': 'fixture-%d' % uid, 'Role': role, 'NickName': 'Fixture'}
+            current['session_token'] = 'token-%d' % uid
+            current['csrf_token'] = 'fixture-csrf'
+
+    def set_mcp(self, uid, enabled):
+        with closing(self.connect()) as db, db:
+            db.execute('UPDATE users SET McpEnabled=? WHERE UserId=?', (1 if enabled else 0, uid))
+
+    def issue_code_as(self, uid):
+        self.login(1) if uid == 1 else self.login_as(uid)
+        verifier, challenge = pkce()
+        response, params = self.authorize(challenge)
+        self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+        return parse_qs(urlsplit(response.headers['Location']).query)['code'][0], verifier
+
+    def hub_query(self):
+        return parse_qs(urlsplit(self.hub.calls[-1]['path']).query)
 
     def revoke_calls(self):
         return [c for c in self.hub.calls if urlsplit(c['path']).path == '/api/v1/session/revoke']
@@ -207,7 +236,7 @@ class McpBridgeTests(unittest.TestCase):
             self.assertNotIn(REDIRECT, response.headers.get('Location', ''))
             with self.client as client:  # 메뉴 함수는 세션을 읽으므로 요청 문맥 안에서 확인한다
                 client.get('/mcp/dashboard')
-                self.assertEqual(self.bridge['menus']('portal'), [], column)
+                self.assertEqual(self.bridge['menus']('children', 'admin_center'), [], column)
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE users SET SessionToken='token-1' WHERE UserId=1")
                 db.execute("UPDATE users SET IsDeactivated='N',Role='admin',LoginId='fixture-1' WHERE UserId=1")
@@ -237,7 +266,8 @@ class McpBridgeTests(unittest.TestCase):
         value = response.get_json()
         self.assertEqual((value['sub'], value['user_id'], value['login_id'], value['amr']), ('eqmgmt-user:1', 1, 'fixture-1', ['pwd']))
         self.assertIsInstance(value['auth_time'], int)
-        self.assertEqual(set(value), {'sub', 'user_id', 'login_id', 'auth_time', 'amr', 'sid'})
+        self.assertEqual(set(value), {'sub', 'user_id', 'login_id', 'auth_time', 'amr', 'sid', 'role', 'is_super_admin', 'mcp_enabled'})
+        self.assertEqual((value['role'], value['is_super_admin'], value['mcp_enabled']), ('admin', True, True))
         self.assertEqual(value['sid'], sid_of('token-1'))  # SessionToken 의 HMAC-SHA256 hex
         self.assertNotIn('token-1', response.get_data(as_text=True))  # 원문 SessionToken 미노출
         self.assertEqual(self.exchange(code, verifier).status_code, 400)  # reuse
@@ -274,8 +304,11 @@ class McpBridgeTests(unittest.TestCase):
         self.assertEqual((response.status_code, response.headers['Location']), (302, 'https://mcp.nekohost.org/dashboard'))
         with self.client as client:
             client.get('/mcp/dashboard')
-            self.assertEqual([m['Url'] for m in self.bridge['menus']('portal')], ['/mcp/dashboard'])
-            self.assertEqual([m['Url'] for m in self.bridge['menus']('children', 'admin_center')], ['/admin/mcp/logs'])
+            self.assertEqual(self.bridge['menus']('portal'), [])  # 메인 포털에는 MCP 카드 없음
+            cards = self.bridge['menus']('children', 'admin_center')
+            self.assertEqual([(m['MenuCode'], m['Url']) for m in cards],
+                             [('mcp_hub', '/mcp/dashboard'), ('mcp_logs', '/admin/mcp/logs')])  # 허브 → 로그 순서
+            self.assertEqual({m['ParentMenuCode'] for m in cards}, {'admin_center'})
             self.assertEqual(self.bridge['menus']('children', 'other'), [])
         self.assertEqual(self.client.get('/admin/mcp/logs').status_code, 200)
 
@@ -364,17 +397,102 @@ class McpBridgeTests(unittest.TestCase):
         self.assertEqual(self.client.post('/real-logout', headers=self.headers).status_code, 302)
         self.assertEqual(len(self.revoke_calls()), before)  # 비소유자 로그아웃은 허브에 알리지 않는다
 
-    def test_session_invalidation_helper_targets_owner_only(self):
+    def test_session_invalidation_helper_contract_v2(self):
         helper = self.real['revoke_mcp_hub_sessions']
+        full = {'sid': None, 'revoke_oauth': True}
         before = len(self.revoke_calls())
-        helper([2, 3])
-        helper(None, exclude=1)  # 전체 강제 로그아웃(본인=소유자 제외)
+        helper([2, 3])  # 일반 사용자, MCP 차단 관리자: 보내지 않음
         helper(2)
         self.assertEqual(len(self.revoke_calls()), before)
-        helper([2, 1])
-        helper()  # DB 복원 등 전체 무효화
-        helper(None, exclude=2)
-        self.assertEqual([c['body'] for c in self.revoke_calls()[before:]], [{'user_id': 1, 'sid': None}] * 3)
+        helper([2, 1])  # 최고 권한자: 브라우저 세션 + OAuth 폐기
+        self.set_mcp(3, True)
+        helper(3)  # MCP 허용 관리자
+        self.set_mcp(3, False)
+        helper(3, force=True)  # MCP 차단·강등·삭제 직후: 판정 없이 보냄
+        helper(all_users=True)  # 전체 강제 로그아웃·DB 복원
+        helper(1, revoke_oauth=False)  # 일반 재로그인: 브라우저 세션만, AI 커넥터 OAuth 유지
+        self.assertEqual([c['body'] for c in self.revoke_calls()[before:]],
+                         [dict(full, user_id=1), dict(full, user_id=3), dict(full, user_id=3),
+                          {'scope': 'all', 'revoke_oauth': True}, {'user_id': 1, 'sid': None, 'revoke_oauth': False}])
+        self.assertTrue(all(c['auth'] == 'Bearer ' + REVOKE_TOKEN for c in self.revoke_calls()[before:]))
+
+    def test_only_plain_relogin_keeps_oauth(self):
+        """[역할] app.py 원본에서 revoke_oauth=False 는 login_page 한 곳뿐이고, 나머지 폐기 지점은 기본값(true)임을 고정한다."""
+        source = ast.parse(globals().get('SOURCE_APP') or (PROJECT / 'app.py').read_text(encoding='utf-8-sig'))
+        calls = {}
+        for function in (n for n in source.body if isinstance(n, ast.FunctionDef)):
+            for call in ast.walk(function):
+                if isinstance(call, ast.Call) and getattr(call.func, 'id', '') == 'revoke_mcp_hub_sessions':
+                    calls.setdefault(function.name, []).append({k.arg: getattr(k.value, 'value', None) for k in call.keywords})
+        keep = {name for name, found in calls.items() if any('revoke_oauth' in kw for kw in found)}
+        self.assertEqual(keep, {'login_page'})
+        self.assertEqual(calls['login_page'], [{'revoke_oauth': False}])
+        for name in ('api_change_my_password', 'api_user_withdraw', 'api_toggle_user_deactivation', 'api_deactivate_selected_users',
+                     'api_update_user_role', 'api_update_user_mcp_access', 'api_reset_user_password', 'api_force_logout_all',
+                     'api_force_logout_selected', 'api_delete_selected_users', 'api_reset_password_logic', '_run_database_restore_job'):
+            self.assertIn(name, calls)  # 권한 회수 지점은 모두 기본값(revoke_oauth=true 또는 scope:all)
+
+    def test_mcp_enabled_admin_has_isolated_access_and_toggle_off_blocks(self):
+        self.login_as(3)
+        _, challenge = pkce()
+        self.assertEqual(self.client.get('/mcp/dashboard').status_code, 404)  # 관리자여도 McpEnabled=0 이면 차단
+        self.assertEqual(self.authorize(challenge)[0].status_code, 404)
+        self.assertEqual(self.client.get('/admin/mcp/logs').status_code, 404)
+        with self.client as client:
+            client.get('/mcp/dashboard')
+            self.assertEqual(self.bridge['menus']('children', 'admin_center'), [])
+        self.set_mcp(3, True)
+        self.assertEqual(self.client.get('/mcp/dashboard').status_code, 302)
+        with self.client as client:
+            client.get('/mcp/dashboard')
+            self.assertEqual([m['MenuCode'] for m in self.bridge['menus']('children', 'admin_center')], ['mcp_hub', 'mcp_logs'])
+        code, verifier = self.issue_code_as(3)
+        value = self.exchange(code, verifier).get_json()
+        self.assertEqual((value['sub'], value['user_id'], value['login_id'], value['role'], value['is_super_admin'],
+                          value['mcp_enabled'], value['sid']),
+                         ('eqmgmt-user:3', 3, 'fixture-3', 'admin', False, True, sid_of('token-3')))
+        # 일반 허용 관리자: 화면에 계정 필터 없음, 브라우저가 보낸 owner_sub 는 무시하고 본인 범위로 강제
+        page = self.client.get('/admin/mcp/logs').get_data(as_text=True)
+        self.assertNotIn('id="mcp-account"', page)
+        self.assertIn('내 계정의 로그만 표시됩니다.', page)
+        self.client.get('/api/admin/mcp/audit/events?owner_sub=eqmgmt-user:1')
+        self.assertEqual(self.hub_query()['owner_sub'], ['eqmgmt-user:3'])
+        for path in ('/api/admin/mcp/audit/summary?owner_sub=eqmgmt-user:1', '/api/admin/mcp/audit/ips?owner_sub=bogus'):
+            self.client.get(path)  # 잘못된 값도 일반 관리자에게는 400 이 아니라 무시(본인 범위)
+            self.assertEqual(self.hub_query()['owner_sub'], ['eqmgmt-user:3'], path)
+        body = {'request_id': '1f8fad5b-d9cb-469f-a165-70867728950e', 'before': None, 'all': True, 'owner_sub': 'eqmgmt-user:1'}
+        self.assertEqual(self.client.post('/api/admin/mcp/audit/purge', json=body, headers=self.headers).status_code, 200)
+        self.assertEqual(self.hub.calls[-1]['body']['owner_sub'], 'eqmgmt-user:3')
+        # 코드 발급 뒤 MCP 차단 → 교환 거부
+        code, verifier = self.issue_code_as(3)
+        self.set_mcp(3, False)
+        self.assertEqual(self.exchange(code, verifier).get_json(), {'error': 'invalid_grant'})
+        self.assertEqual(self.bridge_audit[-1][-1], {'reason': 'principal_inactive'})
+        self.assertEqual(self.client.get('/mcp/dashboard').status_code, 404)
+
+    def test_super_admin_reads_all_logs_and_filters_by_account(self):
+        self.set_mcp(3, True)
+        self.login(1)
+        page = self.client.get('/admin/mcp/logs').get_data(as_text=True)
+        self.assertIn('id="mcp-account"', page)
+        self.assertIn('<option value="eqmgmt-user:1">fixture-1</option>', page)
+        self.assertIn('<option value="eqmgmt-user:3">fixture-3</option>', page)
+        self.assertNotIn('eqmgmt-user:2', page)  # MCP 비허용 계정은 목록에 없음
+        self.client.get('/api/admin/mcp/audit/events')
+        self.assertNotIn('owner_sub', self.hub_query())  # 기본은 전체
+        self.client.get('/api/admin/mcp/audit/events?owner_sub=eqmgmt-user:3')
+        self.assertEqual(self.hub_query()['owner_sub'], ['eqmgmt-user:3'])
+        self.client.get('/api/admin/mcp/audit/summary?owner_sub=eqmgmt-user:3')
+        self.assertEqual(self.hub_query()['owner_sub'], ['eqmgmt-user:3'])
+        for bad in ('eqmgmt-user:0', 'eqmgmt-user:x', 'other:1', 'eqmgmt-user:1&kind=oauth'):
+            self.assertEqual(self.client.get('/api/admin/mcp/audit/events', query_string={'owner_sub': bad}).status_code, 400, bad)
+        body = {'request_id': '2f8fad5b-d9cb-469f-a165-70867728950e', 'before': None, 'all': True}
+        self.client.post('/api/admin/mcp/audit/purge', json=dict(body, owner_sub='eqmgmt-user:3'), headers=self.headers)
+        self.assertEqual(self.hub.calls[-1]['body']['owner_sub'], 'eqmgmt-user:3')
+        self.client.post('/api/admin/mcp/audit/purge', json=dict(body, request_id='3f8fad5b-d9cb-469f-a165-70867728950e'),
+                         headers=self.headers)
+        self.assertNotIn('owner_sub', self.hub.calls[-1]['body'])  # 전체 정리
+        self.assertEqual(self.client.post('/api/admin/mcp/audit/purge', json=dict(body, owner_sub=5), headers=self.headers).status_code, 400)
 
     def test_resume_cookie_lifetime_non_owner_cleanup_and_expired_notice(self):
         with self.client.session_transaction() as current:

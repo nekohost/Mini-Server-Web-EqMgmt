@@ -1,10 +1,10 @@
 """MCP 허브 연동 브리지 (장비관리 측).
 
 [역할]
-- 장비관리 계정(소유자 1명)으로 MCP 허브 로그인을 위임하는 최소 OAuth 형태의 브리지
-  (GET /auth/mcp/authorize, POST /auth/mcp/token).
-- 소유자 전용 포털 메뉴(/mcp/dashboard → 허브 대시보드)와 MCP 로그 조회·정리 화면
-  (/admin/mcp/logs, /api/admin/mcp/audit/*).
+- MCP 허용 관리자(최고 권한 관리자 MCP_OWNER_* 1명 + users.McpEnabled=1 인 활성 관리자)의 장비관리 로그인으로
+  MCP 허브 로그인을 위임하는 최소 OAuth 형태의 브리지(GET /auth/mcp/authorize, POST /auth/mcp/token).
+- 관리자센터 MCP 카드(/mcp/dashboard → 허브 대시보드, /admin/mcp/logs)와 MCP 로그 조회·정리
+  (/api/admin/mcp/audit/*). 일반 허용 관리자는 본인 로그만, 최고 권한 관리자는 전체 + 계정별 필터(owner_sub).
 [의존성]
 - app.py 의 get_db_connection, login_required, csrf_required, log_audit (install 시 전달).
 - 설정(.env 또는 app.config): MCP_BRIDGE_ENABLED, MCP_OWNER_USER_ID, MCP_OWNER_LOGIN_ID,
@@ -13,8 +13,8 @@
 - 세션 동기화: 코드 교환 응답의 sid(SessionToken 의 HMAC) 와 revoke_hub_sessions() 의 Back-Channel 로그아웃.
 [경계·영향]
 - 장비관리 SECRET_KEY·DB·세션 쿠키를 허브와 공유하지 않는다. 허브에는 1회용 코드 교환 결과
-  (소유자 식별값)만 준다. 업무 DB에는 쓰지 않는다(코드는 프로세스 메모리에만 보관).
-- 브리지가 꺼져 있거나 소유자가 아니면 모든 경로가 일반 404로 응답한다.
+  (사용자 식별값·역할 표시)만 준다. 업무 DB에는 쓰지 않는다(코드는 프로세스 메모리에만 보관).
+- 브리지가 꺼져 있거나 MCP 허용 관리자가 아니면 모든 경로가 일반 404로 응답한다.
 - 허브 로그 API 장애는 이 화면의 "수집 불가" 표시로만 끝나며 장비관리의 다른 기능에 전파되지 않는다.
 """
 import base64
@@ -44,6 +44,13 @@ _STATE = re.compile(r'^[A-Za-z0-9._~-]{43,256}$')        # 32바이트 이상 �
 _CHALLENGE = re.compile(r'^[A-Za-z0-9_-]{43}$')          # S256 결과(32바이트)의 base64url, 패딩 없음
 _VERIFIER = re.compile(r'^[A-Za-z0-9._~-]{43,128}$')     # RFC 7636 code_verifier
 _KINDS = {'tool_call', 'oauth', 'device'}
+
+
+_OWNER_SUB = re.compile(r'^eqmgmt-user:[1-9][0-9]{0,11}$')  # 허브 감사 로그 소유자 식별값(토큰 응답 sub 와 같은 형식)
+
+
+def owner_sub(user_id):
+    return 'eqmgmt-user:%d' % int(user_id)
 
 
 def _truthy(value):
@@ -90,32 +97,52 @@ def install_mcp_bridge(app, deps):
     def config():
         return BridgeConfig(app)
 
-    def owner_row(cfg):
-        """[역할] 현재 세션이 활성 소유자 세션인지 DB에서 다시 확인한다(이름 문자열이 아닌 UserId 고정)."""
-        user, token = session.get('user') or {}, session.get('session_token')
-        if not cfg.enabled or not token or str(user.get('UserId')) != str(cfg.owner_id):
+    def load_user(user_id):
+        """[역할] MCP 판정에 필요한 사용자 행을 dict 로 읽는다. McpEnabled 컬럼이 없는 구 DB 는 0(차단)으로 본다."""
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
             return None
         conn = get_db_connection()
         try:
-            row = conn.execute("SELECT UserId, LoginId, Role, IsDeleted, IsDeactivated, SessionToken FROM users WHERE UserId=?",
-                               (cfg.owner_id,)).fetchone()
+            row = conn.execute('SELECT * FROM users WHERE UserId=?', (uid,)).fetchone()
         finally:
             conn.close()
-        if (not row or not hmac.compare_digest(str(row['SessionToken'] or ''), str(token)) or row['LoginId'] != cfg.owner_login
-                or row['Role'] != 'admin' or row['IsDeleted'] != 'N' or row['IsDeactivated'] != 'N'):
+        if row is None:
             return None
-        return row
+        keys = row.keys()
+        return {'UserId': row['UserId'], 'LoginId': row['LoginId'], 'NickName': row['NickName'] if 'NickName' in keys else None,
+                'Role': row['Role'], 'IsDeleted': row['IsDeleted'] or 'N', 'IsDeactivated': row['IsDeactivated'] or 'N',
+                'SessionToken': row['SessionToken'], 'McpEnabled': int(row['McpEnabled'] or 0) if 'McpEnabled' in keys else 0}
 
-    def owner_active(cfg):
-        """[역할] 코드 교환 시점에 세션 없이 소유자 계정 상태를 다시 확인한다."""
-        conn = get_db_connection()
-        try:
-            row = conn.execute("SELECT UserId, LoginId, Role, IsDeleted, IsDeactivated, SessionToken FROM users WHERE UserId=?",
-                               (cfg.owner_id,)).fetchone()
-        finally:
-            conn.close()
-        ok = row and row['LoginId'] == cfg.owner_login and row['Role'] == 'admin' and row['IsDeleted'] == 'N' and row['IsDeactivated'] == 'N'
-        return row if ok else None
+    def is_super(cfg, row):
+        """[역할] 최고 권한 관리자 계정(MCP_OWNER_USER_ID + MCP_OWNER_LOGIN_ID)인지. 상태 확인은 allowed() 가 한다."""
+        return row is not None and row['UserId'] == cfg.owner_id and row['LoginId'] == cfg.owner_login
+
+    def allowed(cfg, row):
+        """[역할] MCP 사용 허용 판정: 활성 관리자이면서 최고 권한 관리자이거나 McpEnabled=1."""
+        return (cfg.enabled and row is not None and row['Role'] == 'admin' and row['IsDeleted'] == 'N'
+                and row['IsDeactivated'] == 'N' and (is_super(cfg, row) or row['McpEnabled'] == 1))
+
+    def principal_row(cfg):
+        """[역할] 현재 세션이 MCP 허용 관리자의 활성 세션인지 DB 에서 다시 확인한다(SessionToken 일치 포함).
+        [반환] 사용자 dict(+ IsSuper) 또는 None.
+        """
+        user, token = session.get('user') or {}, session.get('session_token')
+        if not cfg.enabled or not token:
+            return None
+        row = load_user(user.get('UserId'))
+        if not allowed(cfg, row) or not hmac.compare_digest(str(row['SessionToken'] or ''), str(token)):
+            return None
+        return dict(row, IsSuper=is_super(cfg, row))
+
+    def principal_active(cfg, user_id):
+        """[역할] 코드 교환 시점에 세션 없이 그 사용자의 MCP 허용 상태를 다시 확인한다."""
+        row = load_user(user_id)
+        return dict(row, IsSuper=is_super(cfg, row)) if allowed(cfg, row) else None
+
+    # 이전 이름(단일 소유자 시절)과의 호환: 판정은 이제 허용 관리자 전체다.
+    owner_row = principal_row
 
     def session_sid(session_token, cfg=None):
         """[역할] mgmt 세션 식별값(sid)을 만든다. SessionToken 원문 대신 브리지 비밀 키의 HMAC-SHA256 hex 만 허브에 준다.
@@ -126,25 +153,48 @@ def install_mcp_bridge(app, deps):
             return None
         return hmac.new(cfg.client_secret.encode('utf-8'), str(session_token).encode('utf-8'), hashlib.sha256).hexdigest()
 
-    def revoke_hub_sessions(user_id, sid=None):
-        """[역할] 소유자 mgmt 세션이 끝나거나 바뀌면 허브 로컬 API 로 허브 세션 폐기를 요청한다(Back-Channel 로그아웃).
-        [의존성] MCP_HUB_INTERNAL_URL, MCP_SESSION_REVOKE_TOKEN, MCP_OWNER_USER_ID. sid=None 이면 그 사용자의 모든 허브 세션.
-        [영향] 2초 timeout. 실패해도 예외를 던지지 않고 경고만 남겨 로그아웃 등 mgmt 본래 동작을 막지 않는다.
+    def send_revoke(cfg, body):
+        """[역할] 허브 세션 폐기 API 호출. 실패는 경고 로그만 남기고 False."""
+        if not cfg.hub_internal_url or not cfg.revoke_token:
+            return False
+        result = hub_call(cfg, 'POST', '/api/v1/session/revoke', body=body, token=cfg.revoke_token,
+                          timeout=REVOKE_TIMEOUT, expect_json=False)
+        if not result[0]:
+            app.logger.warning('MCP hub session revoke failed: reason=%s status=%s', result[1], result[2])
+            return False
+        return True
+
+    def revoke_hub_sessions(user_id, sid=None, revoke_oauth=None, force=False):
+        """[역할] mgmt 세션 종료·교체·권한 회수를 허브 로컬 API 로 알린다(Back-Channel, Contract v2).
+        [본문] 로그아웃 {"user_id", "sid"}(revoke_oauth 생략) / 재로그인 {"user_id", "sid": null, "revoke_oauth": false}
+               (브라우저 세션만, AI 커넥터 유지) / 권한 회수 {"user_id", "sid": null, "revoke_oauth": true}(세션 + OAuth 토큰).
+        [대상] MCP 를 쓸 수 있는 관리자(활성 여부 무관: Role='admin' 이고 최고 권한자이거나 McpEnabled=1).
+               force=True 는 판정 없이 보냄(강등·삭제·MCP 차단처럼 이미 대상에서 빠진 직후).
+        [영향] 2초 timeout. 실패해도 예외를 던지지 않고 경고만 남겨 mgmt 본래 동작을 막지 않는다.
         [반환] 허브가 2xx 로 응답하면 True, 대상이 아니거나 실패하면 False.
         """
         try:
             cfg = config()
             uid = int(user_id)
-            if (cfg.owner_id is None or uid != cfg.owner_id or not cfg.hub_internal_url or not cfg.revoke_token
-                    or (sid is not None and not isinstance(sid, str))):
+            if uid <= 0 or (sid is not None and not isinstance(sid, str)) or not cfg.hub_internal_url or not cfg.revoke_token:
                 return False
-            result = hub_call(cfg, 'POST', '/api/v1/session/revoke', body={'user_id': uid, 'sid': sid},
-                              token=cfg.revoke_token, timeout=REVOKE_TIMEOUT, expect_json=False)
-            if not result[0]:
-                app.logger.warning('MCP hub session revoke failed: reason=%s status=%s', result[1], result[2])
-                return False
-            return True
+            if not force:
+                row = load_user(uid)
+                if row is None or row['Role'] != 'admin' or not (is_super(cfg, row) or row['McpEnabled'] == 1):
+                    return False
+            body = {'user_id': uid, 'sid': sid}
+            if revoke_oauth is not None:
+                body['revoke_oauth'] = bool(revoke_oauth)
+            return send_revoke(cfg, body)
         except Exception as error:  # 장애 비전파: 어떤 오류도 호출자에게 올리지 않는다.
+            app.logger.warning('MCP hub session revoke skipped: %s', type(error).__name__)
+            return False
+
+    def revoke_all_hub_sessions():
+        """[역할] 전체 강제 로그아웃·DB 복원 시 모든 허브 세션과 OAuth 토큰 폐기 {"scope":"all","revoke_oauth":true}."""
+        try:
+            return send_revoke(config(), {'scope': 'all', 'revoke_oauth': True})
+        except Exception as error:
             app.logger.warning('MCP hub session revoke skipped: %s', type(error).__name__)
             return False
 
@@ -260,9 +310,9 @@ def install_mcp_bridge(app, deps):
                 or not _VERIFIER.match(verifier) or not hmac.compare_digest(_b64url_sha256(verifier), item['challenge'])):
             log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', None, None, {'reason': 'invalid_grant'})
             return token_error('invalid_grant')
-        row = owner_active(cfg)
+        row = principal_active(cfg, item['user_id'])  # 발급 뒤 강등·정지·MCP 차단이면 교환하지 않는다
         if row is None or row['UserId'] != item['user_id']:
-            log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'owner_inactive'})
+            log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'principal_inactive'})
             return token_error('invalid_grant')
         sid = session_sid(row['SessionToken'], cfg)
         if not sid or not item.get('sid') or not hmac.compare_digest(sid, item['sid']):
@@ -270,8 +320,9 @@ def install_mcp_bridge(app, deps):
             log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'session_changed'})
             return token_error('invalid_grant')
         log_audit(row['UserId'], row['LoginId'], 'MCP_TOKEN_EXCHANGED', 'users', row['UserId'], None, {'ClientId': client_id})
-        response = jsonify(sub='eqmgmt-user:%d' % row['UserId'], user_id=row['UserId'], login_id=row['LoginId'],
-                           auth_time=item['auth_time'], amr=['pwd'], sid=sid)
+        response = jsonify(sub=owner_sub(row['UserId']), user_id=row['UserId'], login_id=row['LoginId'],
+                           auth_time=item['auth_time'], amr=['pwd'], sid=sid,
+                           role='admin', is_super_admin=bool(row['IsSuper']), mcp_enabled=True)
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Pragma'] = 'no-cache'
         return response
@@ -284,45 +335,60 @@ def install_mcp_bridge(app, deps):
         if not raw and not issued:
             return None
         cfg = config()
-        owner = owner_row(cfg) is not None
+        principal = principal_row(cfg) is not None
         params = authorize_params(cfg, dict(parse_qsl(raw))) if raw and cfg.enabled else None
-        if owner and params:
+        if principal and params:
             return clear_resume(redirect('/auth/mcp/authorize?' + urlencode(params)))
-        if owner:
-            g.mcp_resume_expired = True  # 소유자가 복귀 요청을 놓친 경우에만 포털 상단 안내(비소유자에게는 허브를 노출하지 않음)
-        after_this_request(clear_resume)  # 비소유자·만료·무효 요청은 이 포털 응답에서 즉시 지운다.
+        if principal:
+            g.mcp_resume_expired = True  # MCP 허용 관리자가 복귀 요청을 놓친 경우에만 포털 상단 안내(그 외에는 허브를 노출하지 않음)
+        after_this_request(clear_resume)  # 비허용·만료·무효 요청은 이 포털 응답에서 즉시 지운다.
         return None
 
     def owner_menus(kind, parent=None):
-        """[역할] 소유자 세션일 때만 메뉴 카드 1개를 추가로 돌려준다(menus 테이블은 건드리지 않음)."""
-        cfg = config()
-        if owner_row(cfg) is None:
+        """[역할] MCP 허용 관리자 세션일 때만 관리자센터에 MCP 카드 2개(허브 → 로그)를 덧붙인다(menus 테이블은 건드리지 않음).
+        [영향] 메인 포털에는 MCP 카드를 두지 않는다. 관리자센터 API 순서상 AI 연결 관리·AI 도우미 기록 뒤에 붙는다.
+        """
+        if kind != 'children' or parent != 'admin_center' or principal_row(config()) is None:
             return []
-        if kind == 'portal':
-            return [{'MenuCode': 'mcp_hub', 'MenuName': 'MCP 허브', 'Url': '/mcp/dashboard', 'ParentMenuCode': None,
-                     'Description': '원격 MCP 허브 대시보드로 이동합니다.'}]
-        if kind == 'children' and parent == 'admin_center':
-            return [{'MenuCode': 'mcp_logs', 'MenuName': 'MCP 로그', 'Url': '/admin/mcp/logs', 'ParentMenuCode': 'admin_center',
-                     'Description': 'MCP 허브 호출 기록을 조회하고 정리합니다.'}]
-        return []
+        return [{'MenuCode': 'mcp_hub', 'MenuName': 'MCP 허브', 'Url': '/mcp/dashboard', 'ParentMenuCode': 'admin_center',
+                 'Description': '원격 MCP 허브 대시보드로 이동합니다.'},
+                {'MenuCode': 'mcp_logs', 'MenuName': 'MCP 로그', 'Url': '/admin/mcp/logs', 'ParentMenuCode': 'admin_center',
+                 'Description': 'MCP 허브 호출 기록을 조회하고 정리합니다.'}]
 
     @app.get('/mcp/dashboard')
     @login_required
     def mcp_dashboard():
-        """[역할] 소유자만 허브 대시보드로 보낸다. 허브 주소는 서버 설정에만 있다."""
+        """[역할] MCP 허용 관리자만 허브 대시보드로 보낸다. 허브 주소는 서버 설정에만 있다."""
         cfg = config()
-        if owner_row(cfg) is None or not cfg.hub_url.startswith('https://'):
+        if principal_row(cfg) is None or not cfg.hub_url.startswith('https://'):
             abort(404)
         return redirect(cfg.hub_url)
+
+    def mcp_accounts(cfg):
+        """[역할] 최고 권한 관리자의 계정별 필터 목록: 최고 권한자 + McpEnabled=1 인 활성 관리자(owner_sub, 표시 이름)."""
+        conn = get_db_connection()
+        try:
+            columns = {r[1] for r in conn.execute('PRAGMA table_info(users)')}
+            mcp = 'COALESCE(McpEnabled,0)=1' if 'McpEnabled' in columns else '0'
+            rows = conn.execute(f"""SELECT UserId, LoginId FROM users
+                                    WHERE Role='admin' AND COALESCE(IsDeleted,'N')='N' AND COALESCE(IsDeactivated,'N')='N'
+                                      AND ((UserId=? AND LoginId=?) OR {mcp}) ORDER BY UserId""",
+                                (cfg.owner_id, cfg.owner_login)).fetchall()
+        finally:
+            conn.close()
+        return [{'owner_sub': owner_sub(r['UserId']), 'login_id': r['LoginId']} for r in rows]
 
     @app.get('/admin/mcp/logs')
     @login_required
     def mcp_logs_page():
-        """[역할] 소유자 전용 MCP 로그 조회·정리 화면."""
-        if owner_row(config()) is None:
+        """[역할] MCP 로그 조회·정리 화면. 일반 허용 관리자는 본인 로그만, 최고 권한 관리자는 전체 + 계정별 필터."""
+        cfg = config()
+        row = principal_row(cfg)
+        if row is None:
             abort(404)
         # csrf_token 은 app.py 의 기존 context processor 가 세션 토큰으로 주입한다.
-        return render_template('mcp_logs.html', user=session['user'])
+        return render_template('mcp_logs.html', user=session['user'], is_super_admin=row['IsSuper'],
+                               mcp_accounts=mcp_accounts(cfg) if row['IsSuper'] else [])
 
     def hub_call(cfg, method, path, query=None, body=None, token=None, timeout=None, expect_json=True):
         """[역할] 허브 내부 API 를 짧은 timeout 으로 호출한다. 기본은 로그 API(감사 토큰), 세션 폐기는 전용 토큰을 넘긴다.
@@ -372,11 +438,30 @@ def install_mcp_bridge(app, deps):
         reason, status = result[1], result[2]
         return jsonify(success=False, available=False, reason=reason, hub_status=status, message='수집 불가'), 502
 
-    def owner_or_404():
+    def audit_scope(requested=None):
+        """[역할] 감사 로그 열람 범위를 정한다.
+        - 일반 허용 관리자: 브라우저 값과 무관하게 본인 owner_sub 로 강제(본인 로그만).
+        - 최고 권한 관리자: 요청한 owner_sub(형식 검증) 또는 None(전체).
+        [반환] (cfg, row, owner_sub 또는 None)
+        """
         cfg = config()
-        if owner_row(cfg) is None:
+        row = principal_row(cfg)
+        if row is None:
             abort(404)
-        return cfg
+        if not row['IsSuper']:
+            return cfg, row, owner_sub(row['UserId'])
+        requested = request.args.get('owner_sub', '') if requested is None else requested
+        if requested in ('', None):
+            return cfg, row, None
+        if not isinstance(requested, str) or not _OWNER_SUB.match(requested):
+            abort(400)
+        return cfg, row, requested
+
+    def scoped(query, scope):
+        query = dict(query or {})
+        if scope:
+            query['owner_sub'] = scope
+        return query or None
 
     def bounded_int(name, low, high):
         value = request.args.get(name)
@@ -389,8 +474,8 @@ def install_mcp_bridge(app, deps):
     @app.get('/api/admin/mcp/audit/events')
     @login_required
     def mcp_audit_events():
-        """[역할] 허브 로그 목록(커서 페이징)을 그대로 중계한다. 허용한 파라미터만 전달한다."""
-        cfg = owner_or_404()
+        """[역할] 허브 로그 목록(커서 페이징)을 그대로 중계한다. 허용한 파라미터와 서버가 정한 owner_sub 만 전달한다."""
+        cfg, _, scope = audit_scope()
         query = {'limit': bounded_int('limit', 1, 200) or 50}
         for key in ('from', 'to'):
             value = bounded_int(key, 0, 10 ** 11)
@@ -400,30 +485,32 @@ def install_mcp_bridge(app, deps):
         if len(cursor) > 512 or len(device) > 128 or (kind and kind not in _KINDS):
             abort(400)
         query.update({k: v for k, v in (('cursor', cursor), ('device', device), ('kind', kind)) if v})
-        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/events', query))
+        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/events', scoped(query, scope)))
 
     @app.get('/api/admin/mcp/audit/summary')
     @login_required
     def mcp_audit_summary():
-        cfg = owner_or_404()
-        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/summary'))
+        cfg, _, scope = audit_scope()
+        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/summary', scoped(None, scope)))
 
     @app.get('/api/admin/mcp/audit/ips')
     @login_required
     def mcp_audit_ips():
-        cfg = owner_or_404()
+        cfg, _, scope = audit_scope()
         since = bounded_int('since', 0, 10 ** 11)
-        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/ips', {'since': since} if since is not None else None))
+        return hub_response(hub_call(cfg, 'GET', '/api/v1/audit/ips', scoped({'since': since} if since is not None else None, scope)))
 
     @app.post('/api/admin/mcp/audit/purge')
     @login_required
     @csrf_required
     def mcp_audit_purge():
-        """[역할] 확인을 거친 정리 요청을 허브에 한 번 전달한다. request_id 로 멱등성을 보장한다(자동 재전송 없음)."""
-        cfg = owner_or_404()
+        """[역할] 확인을 거친 정리 요청을 허브에 한 번 전달한다. request_id 로 멱등성을 보장한다(자동 재전송 없음).
+        [범위] 일반 허용 관리자는 본인 로그만(owner_sub 강제), 최고 권한 관리자는 선택한 계정 또는 전체.
+        """
         data = request.get_json(silent=True)
-        if not isinstance(data, dict) or set(data) - {'request_id', 'before', 'all'}:
+        if not isinstance(data, dict) or set(data) - {'request_id', 'before', 'all', 'owner_sub'}:
             return jsonify(success=False, message='정리 요청 형식을 확인해 주세요.'), 400
+        cfg, row, scope = audit_scope(data.get('owner_sub') or '')
         try:
             request_id = str(uuid.UUID(str(data.get('request_id'))))
         except ValueError:
@@ -432,10 +519,12 @@ def install_mcp_bridge(app, deps):
         if type(everything) is not bool or not ((everything and before is None) or
                                                  (not everything and type(before) is int and 0 < before < 10 ** 11)):
             return jsonify(success=False, message='정리 범위를 확인해 주세요.'), 400
-        row = owner_row(cfg)
         log_audit(row['UserId'], row['LoginId'], 'MCP_AUDIT_PURGE_REQUESTED', 'mcp_audit', None, None,
-                  {'RequestId': request_id, 'All': everything, 'Before': before})
-        return hub_response(hub_call(cfg, 'POST', '/api/v1/audit/purge', body={'request_id': request_id, 'before': before, 'all': everything}))
+                  {'RequestId': request_id, 'All': everything, 'Before': before, 'OwnerSub': scope})
+        body = {'request_id': request_id, 'before': before, 'all': everything}
+        if scope:
+            body['owner_sub'] = scope
+        return hub_response(hub_call(cfg, 'POST', '/api/v1/audit/purge', body=body))
 
     @app.context_processor
     def mcp_resume_notice():
@@ -444,5 +533,6 @@ def install_mcp_bridge(app, deps):
 
     app.extensions['mcp_bridge'] = {'menus': owner_menus, 'resume': resume_authorize, 'config': config,
                                     'session_sid': session_sid, 'revoke_hub_sessions': revoke_hub_sessions,
+                                    'revoke_all_hub_sessions': revoke_all_hub_sessions,
                                     'owner_id': lambda: config().owner_id}
     return app.extensions['mcp_bridge']

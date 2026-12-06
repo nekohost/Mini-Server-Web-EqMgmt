@@ -6,12 +6,17 @@
      [영향] 허브 장애 시 "수집 불가"만 표시하고 장비관리의 다른 기능에는 영향을 주지 않는다. -->
 <section id="mcp-logs" class="max-w-6xl mx-auto" data-csrf="{{ csrf_token }}">
   <a href="/admin_center" class="underline">← 관리자 센터</a>
-  <p class="my-3 text-sm text-slate-600 dark:text-slate-300">MCP 허브가 기록한 호출 로그입니다. 원본은 허브에 저장되며, 이 화면은 허브 내부 API를 통해 조회·정리만 합니다.</p>
+  <p class="my-3 text-sm text-slate-600 dark:text-slate-300">MCP 허브가 기록한 호출 로그입니다. 원본은 허브에 저장되며, 이 화면은 허브 내부 API를 통해 조회·정리만 합니다.
+    {% if is_super_admin %}최고 권한 관리자는 전체 계정의 로그를 보고 계정별로 거를 수 있습니다.{% else %}내 계정의 로그만 표시됩니다.{% endif %}</p>
   <div id="mcp-summary" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-4" aria-live="polite"></div>
   <div class="flex flex-wrap gap-2 items-end mb-3">
+    {% if is_super_admin %}
+    <!-- 계정별 필터: 값은 서버가 만든 owner_sub 만 사용(브리지가 형식을 다시 검증) -->
+    <label class="flex flex-col text-sm">계정<select id="mcp-account" class="border rounded px-2 py-1"><option value="">전체</option>{% for account in mcp_accounts %}<option value="{{ account.owner_sub }}">{{ account.login_id }}</option>{% endfor %}</select></label>
+    {% endif %}
     <label class="flex flex-col text-sm">종류<select id="mcp-kind" class="border rounded px-2 py-1"><option value="">전체</option><option value="tool_call">도구 호출</option><option value="oauth">OAuth</option><option value="device">기기</option></select></label>
     <button type="button" id="mcp-reload" class="border rounded px-3 py-1">새로고침</button>
-    <button type="button" id="mcp-purge" class="border rounded px-3 py-1 text-red-700">전체 로그 정리</button>
+    <button type="button" id="mcp-purge" class="border rounded px-3 py-1 text-red-700">{% if is_super_admin %}표시 범위 로그 정리{% else %}내 로그 정리{% endif %}</button>
   </div>
   <p id="mcp-status" role="status" class="text-sm mb-2"></p>
   <div class="overflow-x-auto">
@@ -24,7 +29,7 @@
   <dialog id="mcp-dialog" aria-labelledby="mcp-dialog-title">
     <form method="dialog" class="p-4">
       <h2 id="mcp-dialog-title" class="font-bold mb-2">MCP 로그 전체 정리</h2>
-      <p id="mcp-dialog-message" class="mb-4">허브에 저장된 MCP 로그를 모두 삭제합니다. 되돌릴 수 없습니다. 계속할까요?</p>
+      <p id="mcp-dialog-message" class="mb-4">{% if is_super_admin %}현재 선택한 계정 범위(전체 선택 시 모든 계정)의 MCP 로그를 삭제합니다.{% else %}내 계정의 MCP 로그를 모두 삭제합니다.{% endif %} 되돌릴 수 없습니다. 계속할까요?</p>
       <div class="flex justify-end gap-2"><button value="cancel" class="border rounded px-3 py-1">취소</button><button value="accept" class="border rounded px-3 py-1 text-red-700">정리</button></div>
     </form>
   </dialog>

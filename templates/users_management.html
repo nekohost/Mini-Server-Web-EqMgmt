@@ -63,7 +63,7 @@
             <label class="block">역할
                 <select name="Role" class="{{ field_class }}">
                     <option value="user" selected>일반 사용자</option>
-                    <option value="admin">관리자</option>
+                    {% if can_create_admin %}<option value="admin">관리자</option>{% endif %}
                 </select>
             </label>
             <p id="createUserError" role="alert" class="text-red-700 dark:text-red-300 empty:hidden"></p>
@@ -125,7 +125,7 @@
             const res = await fetch('/api/users?_t=' + Date.now(), {signal: window.AbortSignal?.timeout?.(15000)});
             const json = await res.json();
             if (res.ok && json.success) {
-                renderUsers(json.data);
+                renderUsers(json.data, json.viewer || {});
                 return true;
             }
         } catch (err) {
@@ -134,15 +134,30 @@
         return false;
     }
 
-    function renderUsers(users) {
+    function renderUsers(users, viewer) {
         const tbody = document.getElementById('userTableBody');
         tbody.innerHTML = '';
-        
+
         const currentUserId = Number('{{ user.UserId }}');
-        
+        // 최고 권한 관리자 정책: 화면 표시용 잠금. 실제 차단은 각 API 가 DB 로 다시 확인한다.
+        const policy = viewer.policy_enabled === true;
+        const viewerIsSuper = viewer.is_super_admin === true;
+
         users.forEach(u => {
             const isMe = (u.UserId === currentUserId);
             const isDeactivated = (u.IsDeactivated === 'Y');
+            const isSuperRow = u.IsSuperAdmin === true;
+            const adminLocked = policy && !viewerIsSuper && u.Role === 'admin';  // 일반 관리자는 관리자 계정을 조작할 수 없음
+            const roleLocked = isMe || isSuperRow || (policy && !viewerIsSuper);  // 승격·강등은 최고 권한자만, 최고 권한자 강등 불가
+            const actionLocked = isMe || adminLocked;
+            const suspendLocked = actionLocked || isSuperRow;  // 최고 권한자는 정지·삭제 불가
+            const lockClass = 'opacity-30 cursor-not-allowed';
+            let mcpControl = '';
+            if (policy && viewerIsSuper && u.Role === 'admin') {
+                mcpControl = isSuperRow
+                    ? '<span class="text-xs text-slate-500 dark:text-slate-400">MCP 항상 허용</span>'
+                    : `<button onclick="toggleMcpAccess(${Number(u.UserId)}, ${u.McpEnabled !== 1})" class="${u.McpEnabled === 1 ? 'text-rose-600 hover:text-rose-800 dark:text-rose-400' : 'text-sky-600 hover:text-sky-800 dark:text-sky-400'} transition">${u.McpEnabled === 1 ? 'MCP 차단' : 'MCP 허용'}</button>`;
+            }
             
             let statusBadge = '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">🟢 정상</span>';
             if (u.Status === 'DEACTIVATED') {
@@ -156,31 +171,32 @@
             tbody.innerHTML += `
                 <tr class="hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
                     <td class="px-4 py-4 text-center">
-                        <input type="checkbox" class="user-checkbox w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500" value="${Number(u.UserId)}" onchange="updateSelectedButton()">
+                        <input type="checkbox" class="user-checkbox w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500" value="${Number(u.UserId)}" onchange="updateSelectedButton()" ${adminLocked || isSuperRow ? 'disabled title="최고 권한 관리자만 선택할 수 있습니다."' : ''}>
                     </td>
-                    <td class="px-4 py-4 whitespace-nowrap text-sm text-slate-500 dark:text-slate-400">${Number(u.UserId)} ${isMe ? '<span class="text-xs bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300 px-1.5 py-0.5 rounded ml-1 font-bold">ME</span>' : ''}</td>
+                    <td class="px-4 py-4 whitespace-nowrap text-sm text-slate-500 dark:text-slate-400">${Number(u.UserId)} ${isMe ? '<span class="text-xs bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300 px-1.5 py-0.5 rounded ml-1 font-bold">ME</span>' : ''}${isSuperRow ? '<span class="text-xs bg-violet-100 text-violet-800 dark:bg-violet-900/50 dark:text-violet-300 px-1.5 py-0.5 rounded ml-1 font-bold">최고 권한</span>' : ''}</td>
                     <td class="px-4 py-4 whitespace-nowrap text-sm font-bold text-slate-800 dark:text-slate-200">${window.escapeMarkup(u.LoginId)}</td>
                     <td class="px-4 py-4 whitespace-nowrap text-sm text-slate-600 dark:text-slate-300">${window.escapeMarkup(u.Name)} / ${window.escapeMarkup(u.NickName)}</td>
                     <td class="px-4 py-4 whitespace-nowrap">${statusBadge}</td>
                     <td class="px-4 py-4 whitespace-nowrap">
-                        <select onchange="changeRole(${Number(u.UserId)}, this.value)" ${isMe ? 'disabled' : ''}
-                                class="text-xs rounded border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-700 text-slate-800 dark:text-slate-200 focus:ring-blue-500 focus:border-blue-500 ${isMe ? 'opacity-50 cursor-not-allowed' : ''}">
+                        <select onchange="changeRole(${Number(u.UserId)}, this.value)" ${roleLocked ? 'disabled' : ''}
+                                class="text-xs rounded border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-700 text-slate-800 dark:text-slate-200 focus:ring-blue-500 focus:border-blue-500 ${roleLocked ? 'opacity-50 cursor-not-allowed' : ''}">
                             <option value="user" ${u.Role === 'user' ? 'selected' : ''}>일반 사용자</option>
-                            <option value="admin" ${u.Role === 'admin' ? 'selected' : ''}>최고 관리자</option>
+                            <option value="admin" ${u.Role === 'admin' ? 'selected' : ''}>관리자</option>
                         </select>
                     </td>
                     <td class="px-4 py-4 whitespace-nowrap text-xs text-slate-400 dark:text-slate-500">${window.escapeMarkup(u.CreatedAt)}</td>
                     <td class="px-4 py-4 whitespace-nowrap text-right text-xs font-medium space-x-2">
-                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="openResetModal(${Number(u.UserId)}, this.dataset.login)" ${isMe ? 'disabled' : ''}
-                                class="text-amber-600 hover:text-amber-900 dark:text-amber-400 dark:hover:text-amber-300 transition ${isMe ? 'opacity-30 cursor-not-allowed' : ''}">
+                        ${mcpControl}
+                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="openResetModal(${Number(u.UserId)}, this.dataset.login)" ${actionLocked ? 'disabled' : ''}
+                                class="text-amber-600 hover:text-amber-900 dark:text-amber-400 dark:hover:text-amber-300 transition ${actionLocked ? lockClass : ''}">
                             PW초기화
                         </button>
-                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="toggleSingleDeactivation(${Number(u.UserId)}, this.dataset.login, ${isDeactivated})" ${isMe ? 'disabled' : ''}
-                                class="${isDeactivated ? 'text-emerald-600 hover:text-emerald-800 dark:text-emerald-400' : 'text-orange-600 hover:text-orange-800 dark:text-orange-400'} transition ${isMe ? 'opacity-30 cursor-not-allowed' : ''}">
+                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="toggleSingleDeactivation(${Number(u.UserId)}, this.dataset.login, ${isDeactivated})" ${suspendLocked ? 'disabled' : ''}
+                                class="${isDeactivated ? 'text-emerald-600 hover:text-emerald-800 dark:text-emerald-400' : 'text-orange-600 hover:text-orange-800 dark:text-orange-400'} transition ${suspendLocked ? lockClass : ''}">
                             ${isDeactivated ? '계정 활성화' : '계정 비활성화'}
                         </button>
-                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="deleteSingleUser(${Number(u.UserId)}, this.dataset.login)" ${isMe ? 'disabled' : ''}
-                                class="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300 transition ${isMe ? 'opacity-30 cursor-not-allowed' : ''}">
+                        <button data-login="${window.escapeMarkup(u.LoginId)}" onclick="deleteSingleUser(${Number(u.UserId)}, this.dataset.login)" ${suspendLocked ? 'disabled' : ''}
+                                class="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300 transition ${suspendLocked ? lockClass : ''}">
                             영구 삭제
                         </button>
                     </td>
@@ -188,6 +204,29 @@
             `;
         });
         updateSelectedButton();
+    }
+
+    async function toggleMcpAccess(userId, enable) {
+        const message = enable
+            ? '이 관리자 계정에 MCP 허브 사용을 허용하시겠습니까?'
+            : 'MCP 허브 사용을 차단하시겠습니까? 이 계정의 허브 세션과 연결된 AI OAuth 토큰이 즉시 폐기됩니다.';
+        if (!confirm(message)) return;
+        try {
+            showGlobalLoading();
+            const res = await fetch(`/api/users/${userId}/mcp_access`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': window.getCSRFToken()},
+                body: JSON.stringify({ enabled: enable })
+            });
+            const json = await res.json();
+            if (!json.success) alert(json.message);
+            fetchUsers();
+        } catch (err) {
+            console.error(err);
+            alert('MCP 사용 설정을 바꾸지 못했습니다.');
+        } finally {
+            hideGlobalLoading();
+        }
     }
 
     async function changeRole(userId, newRole) {
@@ -264,7 +303,7 @@
     document.addEventListener('DOMContentLoaded', fetchUsers);
 
     function toggleAllCheckboxes(source) {
-        const checkboxes = document.querySelectorAll('.user-checkbox');
+        const checkboxes = document.querySelectorAll('.user-checkbox:not(:disabled)');  // 잠긴(관리자·최고 권한) 행은 일괄 선택에서 제외
         checkboxes.forEach(cb => cb.checked = source.checked);
         updateSelectedButton();
     }

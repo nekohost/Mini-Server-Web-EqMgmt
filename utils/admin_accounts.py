@@ -19,8 +19,10 @@ def account_creator(connection, user_id, session_token):
     """, (user_id, session_token)).fetchone()
 
 
-def create_account(connection, user_id, session_token, payload, log_audit):
-    """Recheck authority under the SQLite writer lock and commit the account and audit together."""
+def create_account(connection, user_id, session_token, payload, log_audit, can_create_admin=None):
+    """Recheck authority under the SQLite writer lock and commit the account and audit together.
+    can_create_admin(connection) -> bool, when given, limits Role='admin' accounts to the super administrator.
+    """
     def require_creator():
         actor = account_creator(connection, user_id, session_token)
         if actor is None:
@@ -41,6 +43,8 @@ def create_account(connection, user_id, session_token, payload, log_audit):
     with connection:
         connection.execute('BEGIN IMMEDIATE')
         actor = require_creator()
+        if role == 'admin' and can_create_admin is not None and not can_create_admin(connection):
+            raise InputError('관리자 계정은 최고 권한 관리자만 생성할 수 있습니다.', 403)
         if connection.execute('SELECT 1 FROM users WHERE LoginId=?', (login,)).fetchone():
             raise InputError('이미 등록된 아이디입니다.', 409)
 
