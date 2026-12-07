@@ -157,6 +157,7 @@ def prepare(key_file=None, provider_url=None):
     if key_file is None:
         raise ValueError('A new configuration requires --key-file; existing USER_AI configuration is preserved without one')
     upstream = provider_origin(provider_url)
+    from utils.public_origin import CANONICAL_ORIGIN
     key = read_private_key(key_file, account.pw_uid)
     created_parent = not CONFIG.parent.exists()
     CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -167,7 +168,7 @@ def prepare(key_file=None, provider_url=None):
         os.chown(CONFIG.parent, account.pw_uid, account.pw_gid)
     values = {
         'USER_AI_ENABLED': 'true', 'USER_AI_WRITE_TOOLS': 'true',
-        'USER_AI_PUBLIC_ORIGIN': 'https://nekohost.org',
+        'PUBLIC_BASE_URL': CANONICAL_ORIGIN, 'USER_AI_PUBLIC_ORIGIN': CANONICAL_ORIGIN,
         'USER_AI_INTERNAL_URL': 'http://127.0.0.1:5000',
         'USER_AI_WORKER_TOKEN': secrets.token_urlsafe(48),
         'USER_AI_PROVIDER_ENCRYPTION_KEY': base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
@@ -192,6 +193,8 @@ def check_copy(release):
     snapshot(ROOT / 'equipment.db', database)
     before = fingerprints(database)
     env = dotenv_values(ROOT / '.env')
+    from utils.public_origin import public_origin
+    public_origin(env, production=True)
     os.environ.update({k: v for k, v in env.items() if v is not None})
     os.environ.update({
         'DATABASE_PATH': str(database), 'DATABASE_OPERATION_ROOT': str(copy_root / 'operations'),
@@ -253,10 +256,14 @@ def activate(release, pid):
     assert argv == [str(ROOT / '.venv/bin/python'), '-u', 'app.py'] and health()
     environment = dict(p.decode().split('=', 1) for p in proc.joinpath('environ').read_bytes().split(b'\0') if p)
     settings = {k: v for k, v in dotenv_values(CONFIG).items() if v is not None}
-    assert all(k.startswith('USER_AI_') for k in settings)
+    assert all(k.startswith('USER_AI_') or k == 'PUBLIC_BASE_URL' for k in settings)
+    from utils.public_origin import public_origin
+    public_origin(settings, production=True)
+    web_settings = dotenv_values(ROOT / '.env')
+    public_origin(web_settings, production=True)
     provider_origin(settings.get('USER_AI_STRATA_URL'), existing=True)
     existing = (ROOT / '.env').read_bytes()
-    assert not any(k.startswith('USER_AI_') for k in dotenv_values(ROOT / '.env')), 'Review existing AI settings instead of overwriting'
+    assert not any(k.startswith('USER_AI_') and k != 'USER_AI_PUBLIC_ORIGIN' for k in web_settings), 'Review existing AI settings instead of overwriting'
     before_secret = dotenv_values(ROOT / '.env').get('SECRET_KEY')
     assert before_secret and len(before_secret) >= 32
     save(release / 'environment-at-activation.env', existing)
@@ -271,7 +278,10 @@ def activate(release, pid):
         raise TimeoutError('Known app did not stop; no force kill was sent')
     snapshot(ROOT / 'equipment.db', release / 'equipment-at-activation.sqlite3')
     before = fingerprints(ROOT / 'equipment.db')
-    candidate = existing.rstrip(b'\r\n') + b'\n\n# Equipment assistant private runtime settings\n' + CONFIG.read_bytes()
+    # PUBLIC_BASE_URL는 기본 웹 설정에 이미 있으므로 같은 키를 두 번 쓰지 않는다.
+    existing_origins = tuple((k + '=').encode() for k in ('PUBLIC_BASE_URL', 'USER_AI_PUBLIC_ORIGIN') if k in web_settings)
+    worker_lines = (line for line in CONFIG.read_bytes().splitlines(keepends=True) if not line.startswith(existing_origins))
+    candidate = existing.rstrip(b'\r\n') + b'\n\n# Equipment assistant private runtime settings\n' + b''.join(worker_lines)
     replace(ROOT / '.env', candidate)
     assert dotenv_values(ROOT / '.env').get('SECRET_KEY') == before_secret
     environment.update(settings)

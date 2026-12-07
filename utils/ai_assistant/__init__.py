@@ -20,6 +20,7 @@ from flask import Blueprint, Response, abort, g, jsonify, render_template, reque
 from flask.sessions import SecureCookieSessionInterface
 
 from utils.roadmap_validation import InputError
+from utils.public_origin import public_origin
 from utils.lineup_node_service import LineupNodeError
 from utils import roadmap_equipment as equipment, roadmap_files as files
 from .domain import Domain
@@ -155,7 +156,8 @@ def install_assistant(app, services):
     app.config.setdefault('USER_AI_ENABLED',enabled(os.getenv('USER_AI_ENABLED','')))
     app.config.setdefault('USER_AI_WRITE_TOOLS',enabled(os.getenv('USER_AI_WRITE_TOOLS','')))
     app.config.setdefault('USER_AI_WORKER_TOKEN',os.getenv('USER_AI_WORKER_TOKEN',''))
-    app.config.setdefault('USER_AI_PUBLIC_ORIGIN',os.getenv('USER_AI_PUBLIC_ORIGIN','https://nekohost.org'))
+    if 'USER_AI_PUBLIC_ORIGIN' not in app.config:
+        app.config['USER_AI_PUBLIC_ORIGIN'] = public_origin(os.environ)
     app.config.setdefault('USER_AI_DATABASE',os.getenv('USER_AI_DATABASE',str(Path(app.instance_path)/'ai'/'assistant.sqlite3')))
     app.config.setdefault('USER_AI_COMPLETION_RESERVE_CHARS',os.getenv('USER_AI_COMPLETION_RESERVE_CHARS','32000000'))
     for key, default in {'USER_AI_STRATA_URL':'http://192.168.0.14:8080', 'USER_AI_STRATA_KEY':'',
@@ -251,8 +253,12 @@ def install_assistant(app, services):
         g.assistant_display_context=mac(app.secret_key,'display',uid,binding)[:32]
         if write:
             csrf=request.headers.get('X-CSRFToken','')
-            if request.headers.get('Origin','')!=app.config['USER_AI_PUBLIC_ORIGIN'] or not isinstance(session.get('csrf_token'),str) or not csrf or not secrets.compare_digest(csrf,session['csrf_token']):
-                raise AssistantError('요청을 확인할 수 없습니다. 화면을 새로고침해 주세요.',403)
+            if request.headers.get('Origin','') != app.config['USER_AI_PUBLIC_ORIGIN']:
+                app.logger.info('assistant write denied reason=origin endpoint=%s', request.endpoint)
+                raise AssistantError(f"장비관리 주소 {app.config['USER_AI_PUBLIC_ORIGIN']}에서 화면을 다시 열어 주세요.",403)
+            if not isinstance(session.get('csrf_token'),str) or not csrf or not secrets.compare_digest(csrf,session['csrf_token']):
+                app.logger.info('assistant write denied reason=csrf endpoint=%s', request.endpoint)
+                raise AssistantError('화면을 새로고침한 뒤 다시 시도해 주세요.',403)
         return actor
 
     def worker(*, require_store=True):

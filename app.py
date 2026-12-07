@@ -29,16 +29,17 @@ from utils.database_contract import configure_connection, connect_database, sche
 from utils.database_contract import assert_contract_version  # 백업 호환성에서도 v1/v2 컬럼·이력을 교차 검사합니다.
 from utils.master_data_service import reference_counts, delete_masters, merge_masters, MasterDataError  # 마스터 관계를 원자적으로 보존합니다.
 import warnings
-from urllib.parse import urlencode  # 재설정 링크의 이메일/토큰을 안전하게 인코딩합니다.
+from urllib.parse import urlencode, urlsplit
 from utils.roadmap_routes import install_roadmap, deadline_values  # 제안 묶음의 HTTP/기한 계약입니다.
 from utils.roadmap_validation import InputError, integer  # 기존 장비 CRUD도 같은 오류/정수 검사를 사용합니다.
 from utils.roadmap_equipment import STATES as EQUIPMENT_STATES, approved_option  # 상태 표시/승인된 참조를 공유합니다.
 from utils.roadmap_files import assert_files as assert_attachment_files  # DB-only 복원에 필요한 첨부를 검사합니다.
 from utils.roadmap_job_lock import notification_lock  # 외부 예약 작업과 복원을 동시에 실행하지 않습니다.
 from utils.roadmap_schema import TABLES as ROADMAP_TABLES  # 백업 비교 행 수에도 확장 테이블을 포함합니다.
-from utils.roadmap_auth import email_verification_proof, matches_email_verification
+from utils.roadmap_auth import email_verification_proof, matches_email_verification, reserve_reset_issuance
 from utils.admin_accounts import account_creator, create_account
-from utils.http_security import client_ip, legacy_audit_payloads, password_reset_origin, referrer_path
+from utils.http_security import client_ip, legacy_audit_payloads, referrer_path
+from utils.public_origin import public_origin
 from utils import access_log_cleanup, http_audit_queue
 from utils.mcp_bridge import install_mcp_bridge  # 허용 관리자 전용 MCP 로그인 위임·로그 중계(독립 모듈)
 from utils import super_admin  # 최고 권한 관리자 판정·관리자 계정 보호 정책
@@ -53,14 +54,16 @@ load_dotenv()
 
 app = Flask(__name__)
 # Nginx 등 리버스 프록시 뒤에서 구동될 때 클라이언트의 진짜 IP를 복구하기 위한 미들웨어 적용
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 # 세션 암호화를 위한 비밀키 설정 (하드코딩 방지: .env에서 가져옴)
 app.secret_key = os.getenv('SECRET_KEY')
 if (not app.secret_key or len(app.secret_key.strip().encode('utf-8')) < 32
         or app.secret_key == 'default_secret_key_if_not_found'):
     raise RuntimeError('A private SECRET_KEY of at least 32 bytes is required before starting the equipment service.')
-app.config['PASSWORD_RESET_ORIGIN'] = password_reset_origin()
+app.config['PUBLIC_BASE_URL'] = public_origin(os.environ)
+app.config['USER_AI_PUBLIC_ORIGIN'] = app.config['PUBLIC_BASE_URL']
+app.config['TRUSTED_HOSTS'] = [urlsplit(app.config['PUBLIC_BASE_URL']).hostname, 'localhost', '127.0.0.1', '[::1]']
 
 # 보안 쿠키 정책 강화
 app.config['SESSION_COOKIE_HTTPONLY'] = True
@@ -5890,29 +5893,26 @@ def api_request_password_reset_logic():
         conn.close()
         return jsonify({"success": True, "message": "입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다."})
 
-    cursor.execute("SELECT ExpiresAt FROM password_resets WHERE UserId = ? ORDER BY ExpiresAt DESC LIMIT 1", (user['UserId'],))
-    last_req = cursor.fetchone()
-    if last_req:
-        last_expires = datetime.strptime(last_req['ExpiresAt'], '%Y-%m-%d %H:%M:%S')
-        if (last_expires - datetime.now()).total_seconds() > 3540:
-            conn.close()
-            return jsonify({"success": True, "message": "입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다."})  # 계정 존재별 응답 차이를 만들지 않습니다.
-
     raw_token = str(uuid.uuid4())
     token_hash = generate_password_hash(raw_token)
-    expires_at = (datetime.now() + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
-
-    cursor.execute("UPDATE password_resets SET IsUsed=1 WHERE UserId=? AND IsUsed=0", (user['UserId'],))
-    cursor.execute("INSERT INTO password_resets (TokenHash, UserId, ExpiresAt, IsUsed) SELECT ?, UserId, ?, 0 FROM users WHERE UserId=? AND Email=? AND IsDeleted='N'",
-                   (token_hash, expires_at, user['UserId'], email))
-    if cursor.rowcount != 1:
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+        issued_at = datetime.now()
+        if not reserve_reset_issuance(conn, user['UserId'], app.secret_key, issued_at):
+            return jsonify(success=True, message='입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다.')
+        expires_at = (issued_at + timedelta(minutes=30)).strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute("UPDATE password_resets SET IsUsed=1 WHERE UserId=? AND IsUsed=0", (user['UserId'],))
+        cursor.execute("INSERT INTO password_resets (TokenHash, UserId, ExpiresAt, IsUsed) SELECT ?, UserId, ?, 0 FROM users WHERE UserId=? AND Email=? AND IsDeleted='N'",
+                       (token_hash, expires_at, user['UserId'], email))
+        if cursor.rowcount != 1:
+            return jsonify(success=True, message='입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다.')
+        conn.commit()
+    finally:
         conn.close()
-        return jsonify(success=True, message='입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다.')
-    conn.commit()
-    conn.close()
 
-    reset_url = app.config['PASSWORD_RESET_ORIGIN'] + '/reset_password#' + urlencode({'token': raw_token, 'email': email})
-    success, msg = send_email(email, "[미니서버] 비밀번호 재설정", f"<a href='{reset_url}'>비밀번호 재설정하기</a>")
+    reset_url = app.config['PUBLIC_BASE_URL'] + '/reset_password#' + urlencode({'token': raw_token, 'email': email})
+    send_email(email, "[장비관리 시스템] 비밀번호 재설정",
+               f"<p>이 링크는 발급 후 30분 동안 한 번 사용할 수 있습니다.</p><a href='{reset_url}'>비밀번호 재설정하기</a>")
 
     return jsonify({"success": True, "message": "입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다."})
 

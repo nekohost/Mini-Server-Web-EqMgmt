@@ -1,18 +1,32 @@
 """선택 실명과 이메일 기반 복구 회귀. 앱·DB·메일은 Linux 임시 fixture에서만 실행합니다."""
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import importlib.util
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from utils.roadmap_auth import email_verification_proof, matches_email_verification
+from utils.public_origin import CANONICAL_ORIGIN, public_origin
 
 
 class EmailProofTests(unittest.TestCase):
+    def test_canonical_origin_and_deployment_contract(self):
+        self.assertEqual(public_origin({'PUBLIC_BASE_URL': CANONICAL_ORIGIN + '/'}, production=True), CANONICAL_ORIGIN)
+        self.assertEqual(public_origin({'PUBLIC_BASE_URL': CANONICAL_ORIGIN + ':443'}, production=True), CANONICAL_ORIGIN)
+        for values in ({}, {'PUBLIC_BASE_URL': 'https://nekohost.org'},
+                       {'PUBLIC_BASE_URL': CANONICAL_ORIGIN, 'USER_AI_PUBLIC_ORIGIN': 'https://fixture.example'},
+                       {'PUBLIC_BASE_URL': CANONICAL_ORIGIN + '/login'}, {'PUBLIC_BASE_URL': 'http://mgmt.nekohost.org'},
+                       {'PUBLIC_BASE_URL': 'https://fixture.example'}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                public_origin(values, production=True)
+
     def test_proof_is_bound_and_bounded_without_exposing_pin_hash(self):
         proof = email_verification_proof('fixture@example.test', 'private-pin-hash', 'fixture-secret', now=1000)
         self.assertNotIn('private-pin-hash', str(proof))
@@ -37,7 +51,8 @@ class OptionalRealNameTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.environment = patch.dict(os.environ, DATABASE_PATH=str(cls.root / 'fixture.db'),
             DATABASE_OPERATION_ROOT=str(cls.root / 'operations'), MAINTENANCE_STATE_PATH=str(cls.root / 'maintenance.json'),
-            EQUIPMENT_ATTACHMENT_ROOT=str(cls.root / 'attachments'), SECRET_KEY='isolated-optional-name-secret-synthetic-0123456789')
+            EQUIPMENT_ATTACHMENT_ROOT=str(cls.root / 'attachments'), SECRET_KEY='isolated-optional-name-secret-synthetic-0123456789',
+            PUBLIC_BASE_URL=CANONICAL_ORIGIN, USER_AI_PUBLIC_ORIGIN=CANONICAL_ORIGIN)
         cls.environment.start()
         spec = importlib.util.spec_from_file_location('optional_name_fixture_app', Path(__file__).resolve().parents[1] / 'app.py')
         cls.module = importlib.util.module_from_spec(spec)
@@ -70,6 +85,78 @@ class OptionalRealNameTests(unittest.TestCase):
             connection.commit()
         self.client = self.new_client()
         self.headers = {'X-CSRFToken': 'fixture-csrf'}
+        self.module.send_email.reset_mock()
+
+    def issue_reset(self, client=None):
+        response = (client or self.client).post('/api/auth/request_password_reset',
+            json={'email': 'existing@example.test'}, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+
+    def reset_token(self):
+        html = self.module.send_email.call_args.args[2]
+        self.assertIn('30분', html)
+        destination = urlsplit(re.search("href='([^']+)'", html)[1])
+        self.assertEqual((destination.scheme, destination.netloc, destination.path, destination.query),
+                         ('https', 'mgmt.nekohost.org', '/reset_password', ''))
+        return parse_qs(destination.fragment)['token'][0]
+
+    def redeem(self, token):
+        return self.client.post('/api/auth/reset_password', headers=self.headers, json={
+            'email': 'existing@example.test', 'token': token, 'new_password': 'AnotherGood1!'}).status_code
+
+    def clock(self, at):
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at if tz is None else at.astimezone(tz)
+        return patch.object(self.module, 'datetime', Fixed)
+
+    def test_reset_valid_before_deadline_used_once(self):
+        at = datetime.now().replace(microsecond=0)
+        with self.clock(at):
+            self.issue_reset()
+            token = self.reset_token()
+        with self.clock(at + timedelta(minutes=30, seconds=-1)):
+            self.assertEqual(self.redeem(token), 200)
+            self.assertEqual(self.redeem(token), 400)
+
+    def test_unused_reset_expires_exactly_at_deadline(self):
+        at = datetime.now().replace(microsecond=0)
+        with self.clock(at):
+            self.issue_reset()
+            token = self.reset_token()
+        with self.clock(at + timedelta(minutes=30)):
+            self.assertEqual(self.redeem(token), 400)
+
+    def test_new_and_legacy_reissue_cooldown(self):
+        at = datetime.now().replace(microsecond=0)
+        with closing(self.connection()) as db:
+            db.execute('INSERT INTO password_resets(TokenHash,UserId,ExpiresAt) VALUES(?,90001,?)',
+                       ('legacy-test', (at + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')))
+            db.commit()
+        for seconds, count in ((59, 0), (60, 1), (119, 1)):
+            with self.clock(at + timedelta(seconds=seconds)):
+                self.issue_reset()
+                self.assertEqual(self.module.send_email.call_count, count)
+
+    def test_concurrent_requests_send_one_mail_and_new_link_after_one_minute(self):
+        at = datetime.now().replace(microsecond=0)
+        with self.clock(at), ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(self.issue_reset, (self.new_client(), self.new_client())))
+        self.assertEqual(self.module.send_email.call_count, 1)
+        with self.clock(at + timedelta(minutes=1)):
+            self.issue_reset()
+        self.assertEqual(self.module.send_email.call_count, 2)
+        with closing(self.connection()) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*), SUM(IsUsed) FROM password_resets').fetchone()[:], (2, 1))
+
+    def test_forwarded_host_and_prefix_do_not_change_public_links(self):
+        with self.module.app.test_request_context('/login', base_url=CANONICAL_ORIGIN):
+            from flask import url_for
+            self.assertEqual(url_for('login_page', _external=True), CANONICAL_ORIGIN + '/login')
+        self.assertEqual(self.client.get('/login', base_url=CANONICAL_ORIGIN, headers={
+            'X-Forwarded-Host': 'other.example.test', 'X-Forwarded-Prefix': '/old'}).status_code, 200)
+        self.assertEqual(self.client.get('/login', base_url='https://other.example.test').status_code, 400)
 
     def new_client(self):
         client = self.module.app.test_client()

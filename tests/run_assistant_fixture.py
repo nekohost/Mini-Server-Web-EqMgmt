@@ -92,6 +92,8 @@ def main():
 os.environ['PYTHONDONTWRITEBYTECODE']='1'
 # Synthetic base fixtures never inherit the production runtime's availability; search suites inject their own transport.
 os.environ['USER_AI_WEB_SEARCH']='false'
+os.environ['PUBLIC_BASE_URL']='https://fixture.example'
+os.environ['USER_AI_PUBLIC_ORIGIN']='https://fixture.example'
 sys.dont_write_bytecode=True
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
 payload=json.loads(zlib.decompress(base64.b64decode(PAYLOAD)))

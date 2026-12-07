@@ -56,7 +56,7 @@ window.fetch=async(path,options={})=>{
   if(url.pathname.endsWith('/probe')){acceptedKey=data.client_key;result.job_id=jid;}
   else if(url.pathname.endsWith('/discover'))provider.last_checked=456;
   else if(url.pathname.endsWith('/models')){
-    if(data.id){Object.assign(provider.models.find(item=>item.id===data.id),{label:data.label,profile_revision:2});result.id=data.id;}
+    if(data.id){Object.assign(provider.models.find(item=>item.id===data.id),{label:data.label,published:data.published,profile_revision:2});result.id=data.id;}
     else {const model={...provider.models[0],id:'6'.repeat(32),upstream:data.upstream,label:data.label};provider.models.push(model);result.id=model.id;}
   }else if(url.pathname==='/api/admin/ai/providers'){
     const created={...providers[0],...data,id:'7'.repeat(32),revision:1,models:[],has_key:1};delete created.api_key;providers.push(created);result.id=created.id;
@@ -159,6 +159,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
     assert(modelForm().closest('details').querySelector('summary strong').textContent==='Renamed model','model-save-through-common-result');
     const policy=adminRequests.find(item=>item.path.endsWith('/models')&&item.data.id);
     assert(policy.data.reasoning_levels.join(',')==='off,low,medium,xhigh'&&policy.data.profile_revision===1,'saved-reasoning-contract-and-revision');
+    const publicationBox=()=>modelForm().querySelector('.provider-fields input[type=checkbox]');
+    publicationBox().checked=false;modelForm().requestSubmit();await shown('모델 설정 저장 완료');await close();
+    assert(!publicationBox().checked&&adminRequests.filter(item=>item.path.endsWith('/models')).at(-1).data.published===false,'uncheck-only-save-acknowledged-and-reloaded');
     const manual=$('provider-manual');manual.elements.upstream.value='manual-fixture-model';manual.elements.label.value='Manual fixture';manual.requestSubmit();await shown('수동 모델 등록 완료');await close();
     assert(document.querySelectorAll('.provider-model-card').length===2,'manual-model-registration-complete');
     $('provider-discover').click();await shown('모델 목록 조회 완료');await close();
@@ -212,6 +215,7 @@ def run_browser(project, assets):
     """[Role] Runs extra 390px/tablet/dark admin scenarios using a loopback-only synthetic transport."""
     app = Flask('admin_providers_browser', static_folder=None)
     app.secret_key = 'synthetic-admin-browser-fixture-only'
+    app.add_url_rule('/logout', 'logout', lambda: ('', 204), methods=['POST'])
     app.jinja_loader = ChoiceLoader([DictLoader({key.removeprefix('templates/'): value for key, value in assets.items() if key.startswith('templates/')}), FileSystemLoader(Path(project) / 'templates')])
 
     @app.get('/static/<path:filename>', endpoint='static')

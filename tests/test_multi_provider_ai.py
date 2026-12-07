@@ -221,6 +221,56 @@ class ProviderTests(unittest.TestCase):
         finally:
             self.login(previous_user)
 
+    def test_mgmt_publication_only_preserves_verified_models_and_conversation(self):
+        from utils.public_origin import CANONICAL_ORIGIN
+        self.app.config['USER_AI_PUBLIC_ORIGIN'] = CANONICAL_ORIGIN
+        self.headers['Origin'] = CANONICAL_ORIGIN
+        cid = self.conversation()
+        self.submit(cid, content='Keep this equipment conversation.')
+        self.finish(self.claim(), content='Saved fixture answer')
+        history_path = '/api/ai/conversations/' + cid + '/messages'
+        history = self.client.get(history_path).get_json()['messages']
+        self.assertEqual(len(history), 2)
+        _, other_mid, _ = self.add_model(upstream='other-provider-model')
+        self.login(1)
+        provider = self.registry.resolve(LEGACY_MODEL)['provider_id']
+        keep = {LEGACY_MODEL}
+        hide = set()
+        with self.store.db(True) as db:
+            for index in range(1, 14):
+                mid = uuid.uuid4().hex
+                name = 'qwen4-35b-a3b-ud-q5_k_xl-strata' if index == 4 else f'STC fixture {index}'
+                db.execute('''INSERT INTO ai_provider_models(id,provider,upstream,label,published,present,sort_order,
+                              context_tokens,profile,verified_revision)
+                              SELECT ?,provider,?,?,1,1,?,context_tokens,profile,? FROM ai_provider_models WHERE id=?''',
+                           (mid, name, name, index, 1 if index < 4 else None, LEGACY_MODEL))
+                (keep if index <= 4 else hide).add(mid)
+        def models():
+            entries = self.client.get('/api/admin/ai/providers').get_json()['providers']
+            return {m['id']: m for p in entries if p['id'] == provider for m in p['models']}
+        before = models()
+        self.assertEqual(len(before), 14)
+        for mid in hide:
+            m = before[mid]
+            payload = dict(id=mid, label=m['label'], published=False, sort_order=m['sort_order'], default=False,
+                           context_tokens=m['context_tokens'], revision=1, profile_revision=m['profile_revision'],
+                           reasoning_levels=m['enabled_levels'], reasoning_default=m['default_level'])
+            path = '/api/admin/ai/providers/' + provider + '/models'
+            rejected = self.client.post(path, json=payload, headers={**self.headers, 'Origin': 'https://nekohost.org'})
+            self.assertEqual(rejected.status_code, 403)
+            admin_post(self, path, payload)
+        after = models()
+        self.assertEqual({mid for mid, m in after.items() if m['published']}, keep)
+        self.assertEqual({mid: (m['verified_revision'], m['profile_revision']) for mid, m in after.items()},
+                         {mid: (m['verified_revision'], m['profile_revision']) for mid, m in before.items()})
+        self.login(2)
+        choices = self.client.get('/api/ai/models').get_json()
+        self.assertEqual({m['id'] for m in choices['models']}, keep | {other_mid})
+        self.assertEqual(sum(bool(m['available']) for m in choices['models'] if m['id'] in keep), 4)
+        self.assertEqual(choices['default_model'], LEGACY_MODEL)
+        self.assertGreaterEqual(self.choose(cid, next(iter(hide))).status_code, 400)
+        self.assertEqual(self.client.get(history_path).get_json()['messages'], history)
+
     def choose(self, cid, mid, level='default', revision=None):
         """[Role] Implements choose within this module's fixed boundary.
         [Dependencies] Isolated Linux fixtures and temporary synthetic data; no production application or database.

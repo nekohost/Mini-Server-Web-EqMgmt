@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import nullcontext
 
 import requests
+from utils.public_origin import public_origin
 
 from .policy import MAX_CONTENT, MAX_REASONING
 from .providers import PROTOCOL
@@ -357,6 +358,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--acknowledge-finished',metavar='OWN_JOB_ID')
     args=parser.parse_args()
+    public_origin(os.environ)
     worker=Worker(os.environ.get('USER_AI_INTERNAL_URL','http://127.0.0.1:5000'),
         os.environ.get('USER_AI_WORKER_TOKEN',''),os.environ.get('USER_AI_STRATA_URL','http://192.168.0.14:8080'),
         os.environ.get('USER_AI_STRATA_KEY',''),os.environ.get('USER_AI_MODEL','qwen3.8-flash-next-iq3_xxs'),

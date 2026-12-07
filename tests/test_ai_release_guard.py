@@ -32,9 +32,9 @@ def helper_source():
 def load_guard_functions(database):
     """[Role] Compiles only ACTIVE/active_jobs/pause, excluding imports, CLI, credentials and application startup."""
     tree = ast.parse(helper_source(), filename='<candidate-release-helper>')
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ('active_jobs', 'pause')
+    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ('active_jobs', 'pause', 'check_public_origins')
                 or isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'ACTIVE' for target in node.targets)]
-    if len(selected) != 3:
+    if len(selected) != 4:
         raise ValueError('reviewed release helper extraction boundary changed')
     namespace = {'sqlite3': sqlite3, 'AI': database, 'json': json}
     exec(compile(ast.Module(body=selected, type_ignores=[]), '<release-guard-only>', 'exec'), namespace)
@@ -65,6 +65,8 @@ class ReleaseGuardTests(unittest.TestCase):
         helper = self.helper
         helper.update({
             'ROOT': Path(self.temporary.name) / 'synthetic-project',
+            'CONFIG': Path(self.temporary.name) / 'synthetic-worker',
+            'values': Mock(return_value={'PUBLIC_BASE_URL': 'https://mgmt.nekohost.org'}),
             'MAINTENANCE': SimpleNamespace(exists=lambda: False),
             'process': Mock(return_value=(SimpleNamespace(exists=lambda: False), ['synthetic-python', '-u', 'app.py'], {})),
             'save': Mock(), 'record': Mock(), 'maintenance': Mock(), 'snapshot': Mock(),
@@ -73,6 +75,16 @@ class ReleaseGuardTests(unittest.TestCase):
             'signal': SimpleNamespace(SIGTERM=15),
         })
         return helper
+
+    def test_missing_or_disagreeing_origins_leave_running_service_alone(self):
+        for worker in ({}, {'PUBLIC_BASE_URL': 'https://nekohost.org'},
+                       {'PUBLIC_BASE_URL': 'https://mgmt.nekohost.org', 'USER_AI_PUBLIC_ORIGIN': 'https://fixture.example'}):
+            helper = self.pause_context()
+            helper['values'].side_effect = [{'PUBLIC_BASE_URL': 'https://mgmt.nekohost.org'}, worker]
+            with self.subTest(worker=worker), self.assertRaises(ValueError):
+                helper['pause'](Path(self.temporary.name), 12345)
+            helper['maintenance'].assert_not_called()
+            self.no_stop()
 
     def no_stop(self):
         """[Role] Asserts a failed gate never reaches even the mocked service stop, signal or quiesced snapshot."""

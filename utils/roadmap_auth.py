@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import ipaddress
 import time
+from datetime import timedelta
 from utils.roadmap_validation import InputError
 
 POLICIES = {  # (계정+IP 한도, IP 한도, 초); 모든 시도를 소비하여 경합/실패회수 유실을 막습니다.
@@ -45,6 +46,21 @@ def peer_address(request, trusted_networks):
         return str(ipaddress.ip_address(request.remote_addr if trusted else peer))
     except ValueError:
         return str(peer)[:64] or 'unknown'  # 파싱 실패가 전달 IP 신뢰로 이어지지 않습니다.
+
+
+def reserve_reset_issuance(connection, user_id, secret, issued_at):
+    """토큰 교체와 같은 트랜잭션에서 계정별 60초 재발급 간격을 확보한다."""
+    # 이전 릴리스의 1시간 토큰에는 발급 시각이 없다. 전환 직전의 요청도 기존 간격을 보장한다.
+    legacy_cutoff = (issued_at + timedelta(minutes=59)).strftime('%Y-%m-%d %H:%M:%S')
+    if connection.execute('SELECT 1 FROM password_resets WHERE UserId=? AND ExpiresAt>? LIMIT 1',
+                          (user_id, legacy_cutoff)).fetchone():
+        return False
+    now = int(issued_at.timestamp())
+    bucket = hmac.new(str(secret).encode(), f'reset-issue:{user_id}'.encode(), hashlib.sha256).hexdigest()
+    claimed = connection.execute('''INSERT INTO auth_rate_buckets(bucket_key,attempts,expires_at) VALUES(?,1,?)
+        ON CONFLICT(bucket_key) DO UPDATE SET attempts=1,expires_at=excluded.expires_at
+        WHERE auth_rate_buckets.expires_at<=?''', (bucket, now + 60, now))
+    return claimed.rowcount == 1
 
 
 def consume(connection, endpoint, account, peer, secret, now=None):

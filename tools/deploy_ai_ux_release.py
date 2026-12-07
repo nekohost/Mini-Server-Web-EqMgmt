@@ -70,6 +70,15 @@ def values(path):
     return {k: v for k, v in dotenv_values(path).items() if v is not None}
 
 
+def check_public_origins():
+    from utils.public_origin import public_origin
+    web = public_origin(values(ROOT / '.env'), production=True)
+    worker = public_origin(values(CONFIG), production=True)
+    if web != worker:
+        raise ValueError('Equipment web and worker origins disagree')
+    return web
+
+
 def snapshot(source, destination):
     """[Role] Makes an online consistent SQLite backup. [Dependencies] Read-only source and private destination. [Impact] Checks integrity/FK without printing rows."""
     save(destination, b'')
@@ -166,6 +175,7 @@ def check_copy(release):
     [Dependencies] Preserved secrets for encrypted provider records; isolated instance/DB/maintenance/file paths and disabled model discovery.
     [Impact] Compares every old AI column/row and lifecycle state with its own baseline; pre-existing trash/restores are preserved rather than assumed absent.
     """
+    check_public_origins()
     test = release / ('copy-' + secrets.token_hex(6))
     test.mkdir(mode=0o700)
     source_equipment = release / ('equipment-quiesced.sqlite3' if (release / 'equipment-quiesced.sqlite3').exists() else 'equipment-before.sqlite3')
@@ -227,6 +237,7 @@ def check_copy(release):
 
 def pause(release, pid):
     """[Role] Quiesces this verified idle app before pulling new templates/modules. [Dependencies] Private process/config/DB backups and current NORMAL gate. [Impact] No forced kill or shared service operation."""
+    check_public_origins()
     if active_jobs():
         raise ValueError('existing assistant work must finish normally before release')
     proc, argv, env = process(pid)
@@ -266,6 +277,7 @@ def activate(release):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(('0.0.0.0', 5000))
+    origin = check_public_origins()
     environment = values(ROOT / '.env')
     worker = values(CONFIG)
     if any(environment.get(k) != worker.get(k) for k in ('USER_AI_WORKER_TOKEN', 'USER_AI_PROVIDER_ENCRYPTION_KEY', 'USER_AI_DATABASE_EPOCH')):
@@ -280,6 +292,7 @@ def activate(release):
             atomic(path, old.rstrip(b'\r\n') + b'\nUSER_AI_DATABASE=' + str(AI).encode() + b'\n')
     old_env = json.loads((release / 'process-environment-before.json').read_text())
     old_env.update(values(ROOT / '.env'))
+    old_env['USER_AI_PUBLIC_ORIGIN'] = origin
     old_env['PYTHONDONTWRITEBYTECODE'] = '1'
     argv = json.loads((release / 'process-before.json').read_text())['argv']
     descriptor = os.open(release / 'app-start.log', os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)

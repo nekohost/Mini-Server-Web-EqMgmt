@@ -31,16 +31,6 @@ def referrer_path(raw):
         return ''
 
 
-def password_reset_origin():
-    value = os.getenv('PUBLIC_BASE_URL') or 'https://nekohost.org'
-    origin = urlsplit(value)
-    if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
-            or origin.password is not None or origin.path not in ('', '/') or origin.query
-            or origin.fragment or any(c.isspace() or c in "<>'\"\\" for c in value)):
-        raise ValueError('PUBLIC_BASE_URL must be a trusted HTTPS origin')
-    return 'https://' + origin.netloc
-
-
 def legacy_audit_payloads(request, response, secret, known_secrets):
     """Only read bounded, already materialized business JSON. Keep events even on failure."""
     if request.endpoint in CREDENTIAL_ENDPOINTS or request.endpoint is None:
