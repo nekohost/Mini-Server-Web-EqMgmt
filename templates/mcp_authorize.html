@@ -1,0 +1,107 @@
+{% extends 'root_frame.html' %}
+
+{% block title %}MCP Hub 로그인 - nekohost{% endblock %}
+
+{% block body %}
+<div class="min-h-screen flex items-center justify-center p-4">
+    <div class="bg-white dark:bg-slate-800 p-8 rounded-2xl shadow-xl w-full max-w-md border border-slate-200 dark:border-slate-700">
+        <div class="text-center mb-6">
+            <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-200 dark:border-teal-800 mb-3">
+                mcp.nekohost.org
+            </span>
+            <h1 class="text-2xl font-bold text-slate-800 dark:text-slate-100">nekohost MCP Hub</h1>
+            {% if mode == 'select_account' and current_user %}
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">계속 사용할 계정을 선택하세요</p>
+            {% else %}
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">관리 채널(mgmt.nekohost.org) 계정으로 로그인하세요</p>
+            {% endif %}
+        </div>
+
+        {% if error %}
+        <div role="alert" class="mb-5 p-3 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 text-sm rounded-lg border border-red-200 dark:border-red-800 text-center">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        {% if mode == 'select_account' and current_user %}
+        <div class="mb-5 p-4 rounded-xl bg-slate-50 dark:bg-slate-700/50 border border-slate-200 dark:border-slate-600">
+            <p class="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">현재 관리 채널에 로그인된 계정</p>
+            <p class="text-base font-bold text-slate-800 dark:text-slate-100">{{ current_user.LoginId }}</p>
+            {% if current_user.NickName %}
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{{ current_user.NickName }}</p>
+            {% endif %}
+        </div>
+
+        <form method="post" action="/auth/mcp/authorize" class="space-y-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="action" value="continue">
+            <input type="hidden" name="client_id" value="{{ params.client_id }}">
+            <input type="hidden" name="redirect_uri" value="{{ params.redirect_uri }}">
+            <input type="hidden" name="state" value="{{ params.state }}">
+            <input type="hidden" name="code_challenge" value="{{ params.code_challenge }}">
+            <input type="hidden" name="code_challenge_method" value="{{ params.code_challenge_method }}">
+            <input type="hidden" name="prompt" value="select_account">
+
+            <button type="submit"
+                    class="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-3 rounded-lg shadow-md transition duration-200">
+                {{ current_user.LoginId }} 계정으로 MCP Hub 계속하기
+            </button>
+        </form>
+
+        <div class="mt-3">
+            <a href="{{ switch_url }}"
+               class="block w-full text-center py-2.5 px-4 rounded-lg border border-slate-300 dark:border-slate-600 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition duration-200">
+                다른 계정으로 로그인
+            </a>
+        </div>
+
+        <p class="mt-5 text-xs text-center text-slate-500 dark:text-slate-400 leading-relaxed">
+            MCP Hub에서 로그아웃해도 관리 채널(mgmt.nekohost.org) 로그인 세션은 유지됩니다.
+        </p>
+
+        {% else %}
+        <form method="post" action="/auth/mcp/authorize" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="action" value="login">
+            <input type="hidden" name="client_id" value="{{ params.client_id }}">
+            <input type="hidden" name="redirect_uri" value="{{ params.redirect_uri }}">
+            <input type="hidden" name="state" value="{{ params.state }}">
+            <input type="hidden" name="code_challenge" value="{{ params.code_challenge }}">
+            <input type="hidden" name="code_challenge_method" value="{{ params.code_challenge_method }}">
+            <input type="hidden" name="prompt" value="login">
+
+            <div>
+                <label for="mcp_login_id" class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">아이디</label>
+                <input type="text" id="mcp_login_id" name="login_id" value="{{ entered_login_id or '' }}" required autocomplete="username" autofocus
+                       class="w-full px-4 py-2.5 bg-white dark:bg-slate-700 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-600 rounded-lg focus:ring-2 focus:ring-teal-500 outline-none transition"
+                       placeholder="관리자 아이디를 입력하세요">
+            </div>
+
+            <div>
+                <label for="mcp_password" class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">비밀번호</label>
+                <input type="password" id="mcp_password" name="password" required autocomplete="current-password"
+                       class="w-full px-4 py-2.5 bg-white dark:bg-slate-700 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-600 rounded-lg focus:ring-2 focus:ring-teal-500 outline-none transition"
+                       placeholder="비밀번호를 입력하세요">
+            </div>
+
+            <button type="submit"
+                    class="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-3 rounded-lg shadow-md transition duration-200">
+                MCP Hub 로그인
+            </button>
+        </form>
+
+        {% if back_url and current_user %}
+        <div class="mt-4 text-center">
+            <a href="{{ back_url }}" class="text-sm text-teal-600 dark:text-teal-400 font-medium hover:underline">
+                {{ current_user.LoginId }} 계정으로 계속하기로 돌아가기
+            </a>
+        </div>
+        {% endif %}
+
+        <p class="mt-5 pt-4 border-t border-slate-100 dark:border-slate-700 text-xs text-center text-slate-500 dark:text-slate-400 leading-relaxed">
+            이 로그인은 MCP Hub 전용이며, 기존 관리 채널(mgmt.nekohost.org) 세션에는 영향을 주지 않습니다.
+        </p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

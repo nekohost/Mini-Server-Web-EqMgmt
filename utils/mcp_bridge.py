@@ -33,6 +33,7 @@ import uuid
 from urllib.parse import urlencode, urlsplit, parse_qsl, unquote
 
 from flask import abort, after_this_request, g, jsonify, make_response, redirect, render_template, request, session
+from werkzeug.security import check_password_hash
 
 CODE_TTL = 60                 # 1회용 코드 유효 시간(초)
 RESUME_TTL = 600              # 로그인 전 인가 요청 보관 시간(초). 새 PC 로그인·비밀번호 확인 시간을 고려
@@ -41,11 +42,13 @@ RESUME_NOTICE_TTL = 3600      # 만료 안내 표시 보관 시간(초)
 REVOKE_TIMEOUT = 2           # 허브 세션 폐기 호출 연결·읽기 timeout(초)
 RESUME_COOKIE = 'mcp_authorize_resume'
 TOKEN_RATE = (30, 60)         # 코드 교환: IP당 60초에 30회
+DIRECT_LOGIN_RATE = (15, 60)  # MCP 전용 로그인: IP당 60초에 15회
 HUB_CONNECT_TIMEOUT, HUB_READ_TIMEOUT = 2, 5
 _STATE = re.compile(r'^[A-Za-z0-9._~-]{43,256}$')        # 32바이트 이상 무작위값의 base64url 표현
 _CHALLENGE = re.compile(r'^[A-Za-z0-9_-]{43}$')          # S256 결과(32바이트)의 base64url, 패딩 없음
 _VERIFIER = re.compile(r'^[A-Za-z0-9._~-]{43,128}$')     # RFC 7636 code_verifier
 _KINDS = {'tool_call', 'oauth', 'device'}
+_PROMPTS = {'', 'select_account', 'login'}
 
 
 _OWNER_SUB = re.compile(r'^eqmgmt-user:[1-9][0-9]{0,11}$')  # 허브 감사 로그 소유자 식별값(토큰 응답 sub 와 같은 형식)
@@ -95,11 +98,20 @@ def install_mcp_bridge(app, deps):
     login_required = deps['login_required']
     csrf_required = deps['csrf_required']
     log_audit = deps['log_audit']
-    codes, rate = {}, {}
+    codes, rate, direct_rate = {}, {}, {}
     lock = threading.Lock()
 
     def config():
         return BridgeConfig(app)
+
+    def _row_to_user(row):
+        if row is None:
+            return None
+        keys = row.keys()
+        return {'UserId': row['UserId'], 'LoginId': row['LoginId'], 'NickName': row['NickName'] if 'NickName' in keys else None,
+                'Role': row['Role'], 'Password': row['Password'] if 'Password' in keys else '',
+                'IsDeleted': row['IsDeleted'] or 'N', 'IsDeactivated': row['IsDeactivated'] or 'N',
+                'SessionToken': row['SessionToken'], 'McpEnabled': int(row['McpEnabled'] or 0) if 'McpEnabled' in keys else 0}
 
     def load_user(user_id):
         """[역할] MCP 판정에 필요한 사용자 행을 dict 로 읽는다. McpEnabled 컬럼이 없는 구 DB 는 0(차단)으로 본다."""
@@ -112,12 +124,18 @@ def install_mcp_bridge(app, deps):
             row = conn.execute('SELECT * FROM users WHERE UserId=?', (uid,)).fetchone()
         finally:
             conn.close()
-        if row is None:
+        return _row_to_user(row)
+
+    def load_user_by_login_id(login_id):
+        """[역할] MCP 전용 로그인(B1) 시 LoginId 로 사용자 행을 읽는다."""
+        if not login_id or len(login_id) > 128:
             return None
-        keys = row.keys()
-        return {'UserId': row['UserId'], 'LoginId': row['LoginId'], 'NickName': row['NickName'] if 'NickName' in keys else None,
-                'Role': row['Role'], 'IsDeleted': row['IsDeleted'] or 'N', 'IsDeactivated': row['IsDeactivated'] or 'N',
-                'SessionToken': row['SessionToken'], 'McpEnabled': int(row['McpEnabled'] or 0) if 'McpEnabled' in keys else 0}
+        conn = get_db_connection()
+        try:
+            row = conn.execute('SELECT * FROM users WHERE LoginId=?', (login_id,)).fetchone()
+        finally:
+            conn.close()
+        return _row_to_user(row)
 
     def is_super(cfg, row):
         """[역할] 최고 권한 관리자 계정(MCP_OWNER_USER_ID + MCP_OWNER_LOGIN_ID)인지. 상태 확인은 allowed() 가 한다."""
@@ -208,24 +226,82 @@ def install_mcp_bridge(app, deps):
         response.delete_cookie(RESUME_EXPIRED_COOKIE, path='/')
         return response
 
+    def pw_fingerprint(password_hash, cfg=None):
+        """[역할] MCP 전용 로그인(B1) 코드 발급 뒤 비밀번호가 바뀌었는지 확인하기 위한 해시 지문."""
+        cfg = cfg or config()
+        if not password_hash or not cfg.client_secret:
+            return None
+        return hmac.new(cfg.client_secret.encode('utf-8'), str(password_hash).encode('utf-8'), hashlib.sha256).hexdigest()
+
     def authorize_params(cfg, args):
         """[역할] 인가 요청 파라미터를 고정 설정과 대조한다. 실패 시 None (리디렉션하지 않음)."""
         keys = ('client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method')
         values = {key: args.get(key, '') for key in keys}
+        prompt = args.get('prompt', '') or ''
         if (not hmac.compare_digest(values['client_id'], cfg.client_id) or values['redirect_uri'] != cfg.redirect_uri
                 or not _STATE.match(values['state']) or not _CHALLENGE.match(values['code_challenge'])
-                or values['code_challenge_method'] != 'S256'):
+                or values['code_challenge_method'] != 'S256' or prompt not in _PROMPTS):
             return None
+        values['prompt'] = prompt
         return values
 
     def purge_codes(now):
         for key in [key for key, item in codes.items() if item['exp'] <= now]:
             codes.pop(key, None)
 
+    def authorize_query(params, prompt=None):
+        data = {k: params[k] for k in ('client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method')}
+        chosen = params.get('prompt', '') if prompt is None else prompt
+        if chosen:
+            data['prompt'] = chosen
+        return urlencode(data)
+
+    def render_authorize_page(params, mode, current_user=None, error=None, entered_login_id='', status=200):
+        """[역할] MCP 전용 로그인(B1) 또는 계정 확인(B2) 화면을 렌더링한다."""
+        if 'csrf_token' not in session:
+            session['csrf_token'] = secrets.token_hex(16)
+        switch_url = '/auth/mcp/authorize?' + authorize_query(params, 'login')
+        back_url = ('/auth/mcp/authorize?' + authorize_query(params, 'select_account')) if current_user is not None else None
+        html = render_template('mcp_authorize.html', mode=mode, current_user=current_user, params=params,
+                               switch_url=switch_url, back_url=back_url, error=error,
+                               entered_login_id=entered_login_id, csrf_token=session['csrf_token'])
+        response = make_response(html, status)
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['X-Frame-Options'] = 'DENY'
+        return response
+
+    def issue_authorize_code(cfg, row, params, auth_mode='session'):
+        """[역할] 60초 1회용 PKCE 코드를 발급하고 허브 콜백으로 리디렉션한다."""
+        now = time.time()
+        code = secrets.token_urlsafe(32)
+        entry = {'exp': now + CODE_TTL, 'client_id': cfg.client_id, 'redirect_uri': cfg.redirect_uri,
+                 'challenge': params['code_challenge'], 'user_id': row['UserId'], 'login_id': row['LoginId'],
+                 'auth_time': int(now), 'auth_mode': auth_mode}
+        if auth_mode == 'direct':
+            entry['sid'] = None
+            entry['pw_fp'] = pw_fingerprint(row['Password'], cfg)
+        else:
+            entry['sid'] = session_sid(row['SessionToken'], cfg)
+        with lock:
+            purge_codes(now)
+            if len(codes) >= 64:
+                return make_response('잠시 후 다시 시도해 주세요.', 429)
+            codes[code] = entry
+        log_audit(row['UserId'], row['LoginId'], 'MCP_AUTHORIZE_CODE_ISSUED', 'users', row['UserId'], None,
+                  {'ClientId': cfg.client_id, 'AuthMode': auth_mode})
+        response = redirect(cfg.redirect_uri + '?' + urlencode({'code': code, 'state': params['state']}))
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        clear_resume(response)
+        return response
+
     @app.get('/auth/mcp/authorize')
     def mcp_authorize():
         """[역할] 소유자 로그인을 확인하고 60초 1회용 코드를 붙여 허브 콜백으로 보낸다.
-        [영향] 비활성·비소유자는 404. 미로그인은 요청을 짧은 쿠키에 보관하고 로그인으로 보낸다(로그인 시 세션이 비워지므로).
+        [영향] prompt=select_account/login 은 MCP 전용 확인(B2)·로그인(B1) 화면을 제공하며 기존 mgmt 세션을 건드리지 않는다.
+               prompt 생략 시 기존 동작(미로그인 → /login 복귀, 비소유자 → 404, 허용 관리자 → 즉시 코드 발급)을 유지한다.
         """
         cfg = config()
         if not cfg.enabled:
@@ -233,10 +309,16 @@ def install_mcp_bridge(app, deps):
         params = authorize_params(cfg, request.args)
         if params is None:
             return make_response('잘못된 인가 요청입니다.', 400)
+        prompt = params['prompt']
+        if prompt in ('select_account', 'login'):
+            row = owner_row(cfg)
+            if prompt == 'select_account' and row is not None:
+                return render_authorize_page(params, 'select_account', current_user=row)
+            return render_authorize_page(params, 'login', current_user=row)
         if not (session.get('user') or {}).get('UserId') or not session.get('session_token'):
             response = redirect('/login')
             secure = app.config.get('SESSION_COOKIE_SECURE', True)
-            response.set_cookie(RESUME_COOKIE, urlencode(params), max_age=RESUME_TTL, path='/', httponly=True,
+            response.set_cookie(RESUME_COOKIE, authorize_query(params, ''), max_age=RESUME_TTL, path='/', httponly=True,
                                 secure=secure, samesite='Lax')
             # 복귀 요청이 만료돼 포털에 남았을 때 안내하기 위한 표시(인가 값은 담지 않는다).
             response.set_cookie(RESUME_EXPIRED_COOKIE, '1', max_age=RESUME_NOTICE_TTL, path='/', httponly=True,
@@ -245,21 +327,53 @@ def install_mcp_bridge(app, deps):
         row = owner_row(cfg)
         if row is None:
             abort(404)
-        now = time.time()
-        code = secrets.token_urlsafe(32)
-        with lock:
-            purge_codes(now)
-            if len(codes) >= 64:  # 단일 소유자에게 동시 대기 코드가 많을 이유가 없다.
-                return make_response('잠시 후 다시 시도해 주세요.', 429)
-            codes[code] = {'exp': now + CODE_TTL, 'client_id': cfg.client_id, 'redirect_uri': cfg.redirect_uri,
-                           'challenge': params['code_challenge'], 'user_id': row['UserId'], 'login_id': row['LoginId'],
-                           'auth_time': int(now), 'sid': session_sid(row['SessionToken'], cfg)}
-        log_audit(row['UserId'], row['LoginId'], 'MCP_AUTHORIZE_CODE_ISSUED', 'users', row['UserId'], None, {'ClientId': cfg.client_id})
-        response = redirect(cfg.redirect_uri + '?' + urlencode({'code': code, 'state': params['state']}))
-        response.headers['Cache-Control'] = 'no-store'
-        response.headers['Referrer-Policy'] = 'no-referrer'
-        clear_resume(response)
-        return response
+        return issue_authorize_code(cfg, row, params, auth_mode='session')
+
+    @app.post('/auth/mcp/authorize')
+    def mcp_authorize_submit():
+        """[역할] B2(현재 mgmt 계정으로 계속하기) 및 B1(MCP 전용 ID/PW 로그인) 제출을 처리한다.
+        [경계] B1 로그인은 기존 mgmt 브라우저 세션 및 users.SessionToken 을 절대 변경하지 않는다.
+        """
+        cfg = config()
+        if not cfg.enabled:
+            abort(404)
+        params = authorize_params(cfg, request.form)
+        if params is None:
+            return make_response('잘못된 인가 요청입니다.', 400)
+        expected_csrf = session.get('csrf_token')
+        sent_csrf = request.form.get('csrf_token', '')
+        if not expected_csrf or not hmac.compare_digest(str(expected_csrf), str(sent_csrf)):
+            return make_response('CSRF 토큰 검증에 실패했습니다. 새로고침 후 다시 시도해 주세요.', 403)
+        action = request.form.get('action', '')
+        if action == 'continue':
+            row = owner_row(cfg)
+            if row is None:
+                return render_authorize_page(params, 'login', None,
+                                             error='현재 관리 채널 세션이 만료되었습니다. 다시 로그인해 주세요.', status=401)
+            return issue_authorize_code(cfg, row, params, auth_mode='session')
+        if action == 'login':
+            now, ip = time.time(), request.remote_addr or ''
+            with lock:
+                window = [t for t in direct_rate.get(ip, []) if t > now - DIRECT_LOGIN_RATE[1]]
+                window.append(now)
+                direct_rate[ip] = window
+                if len(direct_rate) > 1024:
+                    direct_rate.clear()
+            if len(window) > DIRECT_LOGIN_RATE[0]:
+                return render_authorize_page(params, 'login', owner_row(cfg),
+                                             error='로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.', status=429)
+            login_id = (request.form.get('login_id') or '').strip()
+            password = request.form.get('password') or ''
+            row = load_user_by_login_id(login_id)
+            valid = allowed(cfg, row) and bool(row.get('Password')) and check_password_hash(row['Password'], password)
+            if not valid:
+                log_audit(row['UserId'] if row else None, login_id or None, 'MCP_DIRECT_LOGIN_FAILED', 'users',
+                          row['UserId'] if row else None, None, {'reason': 'invalid_or_forbidden'})
+                return render_authorize_page(params, 'login', owner_row(cfg),
+                                             error='아이디 또는 비밀번호가 올바르지 않거나 MCP 접근 권한이 없습니다.',
+                                             entered_login_id=login_id, status=401)
+            return issue_authorize_code(cfg, dict(row, IsSuper=is_super(cfg, row)), params, auth_mode='direct')
+        return make_response('잘못된 인가 요청입니다.', 400)
 
     def token_error(error, status=400):
         response = jsonify(error=error)
@@ -318,11 +432,18 @@ def install_mcp_bridge(app, deps):
         if row is None or row['UserId'] != item['user_id']:
             log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'principal_inactive'})
             return token_error('invalid_grant')
-        sid = session_sid(row['SessionToken'], cfg)
-        if not sid or not item.get('sid') or not hmac.compare_digest(sid, item['sid']):
-            # 코드 발급 뒤 60초 안에 로그아웃·재로그인 등으로 mgmt 세션이 바뀌면 교환하지 않는다.
-            log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'session_changed'})
-            return token_error('invalid_grant')
+        if item.get('auth_mode') == 'direct':
+            pw_fp = pw_fingerprint(row['Password'], cfg)
+            if not pw_fp or not item.get('pw_fp') or not hmac.compare_digest(pw_fp, item['pw_fp']):
+                log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'credentials_changed'})
+                return token_error('invalid_grant')
+            sid = None
+        else:
+            sid = session_sid(row['SessionToken'], cfg)
+            if not sid or not item.get('sid') or not hmac.compare_digest(sid, item['sid']):
+                # 코드 발급 뒤 60초 안에 로그아웃·재로그인 등으로 mgmt 세션이 바뀌면 교환하지 않는다.
+                log_audit(None, None, 'MCP_TOKEN_FAILED', 'users', item['user_id'], None, {'reason': 'session_changed'})
+                return token_error('invalid_grant')
         log_audit(row['UserId'], row['LoginId'], 'MCP_TOKEN_EXCHANGED', 'users', row['UserId'], None, {'ClientId': client_id})
         response = jsonify(sub=owner_sub(row['UserId']), user_id=row['UserId'], login_id=row['LoginId'],
                            auth_time=item['auth_time'], amr=['pwd'], sid=sid,

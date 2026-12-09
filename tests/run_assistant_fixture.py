@@ -47,7 +47,7 @@ def main():
             relative=file.relative_to(source_root).with_suffix('')
             parts=relative.parts[:-1] if file.stem=='__init__' else relative.parts
             sources['.'.join(parts)]={'source':file.read_text(encoding='utf-8-sig'),'package':file.stem=='__init__'}
-    candidate_paths=('templates/equipment_ai.html','templates/equipment_ai_providers.html','templates/equipment_ai_model_archive.html','templates/mcp_logs.html','templates/equipment_ai_logs.html','templates/mypage.html',
+    candidate_paths=('templates/equipment_ai.html','templates/equipment_ai_providers.html','templates/equipment_ai_model_archive.html','templates/mcp_logs.html','templates/mcp_authorize.html','templates/equipment_ai_logs.html','templates/mypage.html',
         'static/css/equipment_ai.css','static/css/equipment_ai_providers.css',
         'static/js/equipment_ai.js','static/js/equipment_ai_providers.js','static/js/session_timer.js')
     assets={relative:((overlay/relative) if (overlay/relative).is_file() else project/relative).read_text(encoding='utf-8-sig') for relative in candidate_paths}

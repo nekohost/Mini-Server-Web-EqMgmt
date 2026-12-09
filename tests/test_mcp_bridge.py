@@ -603,3 +603,106 @@ class McpBridgeTests(unittest.TestCase):
         self.assertIn('MCP 허브 로그인 요청이 만료되었습니다.', html)
         self.assertIn('href="/mcp/dashboard"', html)
         self.assertIn('허브로 다시 이동', html)
+
+    def test_prompt_select_account_and_direct_login_isolate_mgmt_session(self):
+        from werkzeug.security import generate_password_hash
+        self.set_mcp(3, True)
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE users SET Password=? WHERE UserId=1", (generate_password_hash('pw-owner-1'),))
+            db.execute("UPDATE users SET Password=?, SessionToken=NULL WHERE UserId=3", (generate_password_hash('pw-admin-3'),))
+            db.execute("UPDATE users SET Password=? WHERE UserId=2", (generate_password_hash('pw-user-2'),))
+
+        # 1. 잘못된 prompt 값은 400 거부
+        verifier, challenge = pkce()
+        self.assertEqual(self.authorize(challenge, prompt='none')[0].status_code, 400)
+
+        # 2. mgmt 미로그인 상태에서 prompt=select_account → B1(MCP 전용 로그인) 화면을 직접 표시
+        with self.client.session_transaction() as current:
+            current.clear()
+        page_resp, params = self.authorize(challenge, prompt='select_account')
+        self.assertEqual(page_resp.status_code, 200)
+        html = page_resp.get_data(as_text=True)
+        self.assertIn('name="action" value="login"', html)
+        self.assertEqual(page_resp.headers.get('Cache-Control'), 'no-store')
+        csrf = re.search(r'name="csrf_token" value="([^"]+)"', html).group(1)
+
+        # CSRF 불일치 거부
+        bad_csrf = self.client.post('/auth/mcp/authorize', data=dict(params, csrf_token='wrong', action='login',
+                                                                     login_id='fixture-3', password='pw-admin-3'))
+        self.assertEqual(bad_csrf.status_code, 403)
+
+        # 비허용 계정(user 2) 및 잘못된 비밀번호 거부 (동일한 일반 오류 메시지)
+        for lid, pw in (('fixture-2', 'pw-user-2'), ('fixture-3', 'wrong-pw'), ('nobody', 'pw')):
+            fail = self.client.post('/auth/mcp/authorize', data=dict(params, csrf_token=csrf, action='login',
+                                                                     login_id=lid, password=pw))
+            self.assertEqual(fail.status_code, 401, lid)
+            self.assertIn('아이디 또는 비밀번호가 올바르지 않거나 MCP 접근 권한이 없습니다.', fail.get_data(as_text=True))
+
+        # B1 직접 로그인 성공 (SessionToken=NULL 인 계정 3도 가능, mgmt 세션 생성/변경 없음)
+        ok_direct = self.client.post('/auth/mcp/authorize', data=dict(params, csrf_token=csrf, action='login',
+                                                                      login_id='fixture-3', password='pw-admin-3'))
+        self.assertEqual(ok_direct.status_code, 302)
+        code = parse_qs(urlsplit(ok_direct.headers['Location']).query)['code'][0]
+        token_resp = self.exchange(code, verifier)
+        self.assertEqual(token_resp.status_code, 200)
+        body = token_resp.get_json()
+        self.assertEqual(body['sub'], 'eqmgmt-user:3')
+        self.assertEqual(body['login_id'], 'fixture-3')
+        self.assertIsNone(body['sid'])
+        self.assertFalse(body['is_super_admin'])
+        with self.client.session_transaction() as current:
+            self.assertNotIn('user', current)  # mgmt 브라우저 세션이 생기지 않음
+
+        # 3. mgmt 로그인 상태(계정 1)에서 prompt=select_account → B2(계정 확인 화면) 표시
+        self.login(1)
+        with closing(self.connect()) as db:
+            orig_token_1 = db.execute("SELECT SessionToken FROM users WHERE UserId=1").fetchone()['SessionToken']
+        verifier2, challenge2 = pkce()
+        b2_resp, params2 = self.authorize(challenge2, prompt='select_account')
+        self.assertEqual(b2_resp.status_code, 200)
+        b2_html = b2_resp.get_data(as_text=True)
+        self.assertIn('name="action" value="continue"', b2_html)
+        self.assertIn('fixture-1 계정으로 MCP Hub 계속하기', b2_html)
+        self.assertIn('prompt=login', b2_html)
+        csrf2 = re.search(r'name="csrf_token" value="([^"]+)"', b2_html).group(1)
+
+        # B2 계속하기 제출 → 기존 mgmt 세션(sid 포함)으로 코드 발급·교환
+        cont_resp = self.client.post('/auth/mcp/authorize', data=dict(params2, csrf_token=csrf2, action='continue'))
+        self.assertEqual(cont_resp.status_code, 302)
+        code2 = parse_qs(urlsplit(cont_resp.headers['Location']).query)['code'][0]
+        token2 = self.exchange(code2, verifier2).get_json()
+        self.assertEqual(token2['sub'], 'eqmgmt-user:1')
+        self.assertTrue(token2['is_super_admin'])
+        self.assertIsInstance(token2['sid'], str)
+
+        # 4. B2 → "다른 계정으로 로그인"(prompt=login)으로 계정 3 로그인 시 기존 mgmt 세션(계정 1)은 그대로 유지
+        verifier3, challenge3 = pkce()
+        b1_switch, params3 = self.authorize(challenge3, prompt='login')
+        self.assertEqual(b1_switch.status_code, 200)
+        b1_html = b1_switch.get_data(as_text=True)
+        self.assertIn('name="action" value="login"', b1_html)
+        self.assertIn('fixture-1 계정으로 계속하기로 돌아가기', b1_html)
+        csrf3 = re.search(r'name="csrf_token" value="([^"]+)"', b1_html).group(1)
+        sw_resp = self.client.post('/auth/mcp/authorize', data=dict(params3, csrf_token=csrf3, action='login',
+                                                                    login_id='fixture-3', password='pw-admin-3'))
+        self.assertEqual(sw_resp.status_code, 302)
+        code3 = parse_qs(urlsplit(sw_resp.headers['Location']).query)['code'][0]
+        token3 = self.exchange(code3, verifier3).get_json()
+        self.assertEqual(token3['sub'], 'eqmgmt-user:3')
+        self.assertIsNone(token3['sid'])
+        # 기존 mgmt 세션(계정 1) 및 DB SessionToken 모두 변경 없음
+        with self.client.session_transaction() as current:
+            self.assertEqual(current['user']['UserId'], 1)
+        with closing(self.connect()) as db:
+            self.assertEqual(db.execute("SELECT SessionToken FROM users WHERE UserId=1").fetchone()['SessionToken'], orig_token_1)
+            self.assertIsNone(db.execute("SELECT SessionToken FROM users WHERE UserId=3").fetchone()['SessionToken'])
+
+        # 5. B1 코드 발급 후 비밀번호가 변경되면 코드 교환 거부
+        verifier4, challenge4 = pkce()
+        _, params4 = self.authorize(challenge4, prompt='login')
+        sw_resp4 = self.client.post('/auth/mcp/authorize', data=dict(params4, csrf_token=csrf3, action='login',
+                                                                     login_id='fixture-3', password='pw-admin-3'))
+        code4 = parse_qs(urlsplit(sw_resp4.headers['Location']).query)['code'][0]
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE users SET Password=? WHERE UserId=3", (generate_password_hash('pw-admin-3-changed'),))
+        self.assertEqual(self.exchange(code4, verifier4).status_code, 400)
