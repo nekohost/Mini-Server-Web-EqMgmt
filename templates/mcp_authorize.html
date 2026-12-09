@@ -12,8 +12,6 @@
             <h1 class="text-2xl font-bold text-slate-800 dark:text-slate-100">nekohost MCP Hub</h1>
             {% if mode == 'select_account' and current_user %}
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">계속 사용할 계정을 선택하세요</p>
-            {% else %}
-            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">관리 채널(mgmt.nekohost.org) 계정으로 로그인하세요</p>
             {% endif %}
         </div>
 
@@ -97,10 +95,6 @@
             </a>
         </div>
         {% endif %}
-
-        <p class="mt-5 pt-4 border-t border-slate-100 dark:border-slate-700 text-xs text-center text-slate-500 dark:text-slate-400 leading-relaxed">
-            이 로그인은 MCP Hub 전용이며, 기존 관리 채널(mgmt.nekohost.org) 세션에는 영향을 주지 않습니다.
-        </p>
         {% endif %}
     </div>
 </div>
