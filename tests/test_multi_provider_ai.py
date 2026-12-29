@@ -1156,6 +1156,29 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(route['profile']['default_level'],'max')
             self.assertEqual([c['payload'].get('reasoning_effort') for c in peer.calls[first:]],[None,None,'none','low','medium','high','xhigh','max'])
 
+    def test_restart_preserves_unconfigured_discovery_and_archived_profiles(self):
+        """자동 발견된 미시험 모델은 재기동 시 원본과 대화 기본값을 보존하고 계속 시험을 요구한다."""
+        with fake_provider(self) as peer:
+            pid, _, _ = self.add_model(peer, manual=False, tools=False)
+            peer.models = [{'id': name} for name in ('fixture-chat','fresh','absent')]
+            self.registry.discover(pid, True)
+            peer.models.pop()
+            self.registry.discover(pid, True)
+            cid = self.conversation()
+            with self.store.db(True) as db:
+                db.execute("UPDATE conversations SET selection_id=NULL,next_level='low' WHERE id=?", (cid,))
+                before = [tuple(row) for row in db.execute("SELECT * FROM ai_provider_models ORDER BY id")]
+                empty = db.execute("SELECT id, present FROM ai_provider_models WHERE provider=? AND profile='{}' ORDER BY present", (pid,)).fetchall()
+                self.assertEqual([r['present'] for r in empty], [0,1])
+            for _ in range(2):
+                registry = Registry(self.store, self.app.config)
+                choices = {m['id']:m for m in registry.choices()['models']}
+                self.assertNotIn(empty[0]['id'], choices)
+                self.assertFalse(choices[empty[1]['id']]['available'])
+                with self.store.db() as db:
+                    self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM ai_provider_models ORDER BY id")], before)
+                    self.assertEqual(db.execute("SELECT next_level FROM conversations WHERE id=?", (cid,)).fetchone()[0], 'low')
+
     def test_legacy_reasoning_upgrade_preserves_history_and_accepted_snapshot(self):
         """[Role] Converts only next-turn alias names and proves startup migration is idempotent.
         [Dependencies] A synthetic pre-versioned profile/conversation and frozen accepted route.

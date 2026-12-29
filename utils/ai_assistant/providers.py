@@ -112,8 +112,12 @@ class Registry:
                 db.execute('INSERT INTO ai_provider_models(id,provider,upstream,label,context_tokens,profile,verified_revision,checked) VALUES(?,?,?,?,?,?,?,?)', (LEGACY_MODEL, LEGACY_PROVIDER, model_id, 'Qwen3.8 Flash Next' if approved else '기존 연결 모델 · 시험 필요', 65536, canonical(profile), 1 if approved else None, time.time()))
                 db.execute('UPDATE ai_provider_settings SET default_model=?', (LEGACY_MODEL,))
             # Upgrade only next-turn choices and profile names. Accepted route snapshots/history stay byte-for-byte intact.
+            # 자동 발견 뒤 시험·선택 이력이 없는 빈 행은 이전 버전의 추론 설정이 아니다.
+            # 읽을 때만 기본값을 계산해 재기동으로 저장값이나 대화의 추론 단계가 달라지지 않게 한다.
             for model in db.execute('''SELECT m.id,m.upstream,m.profile,r.adapter FROM ai_provider_models m JOIN ai_providers p ON p.id=m.provider
-                    JOIN ai_provider_revisions r ON r.provider=p.id AND r.revision=p.revision''').fetchall():
+                    JOIN ai_provider_revisions r ON r.provider=p.id AND r.revision=p.revision
+                    WHERE NOT (m.profile='{}' AND m.manual=0 AND m.profile_revision=1 AND m.verified_revision IS NULL
+                        AND m.id NOT IN (SELECT selection_id FROM conversations WHERE selection_id IS NOT NULL))''').fetchall():
                 old_profile = json.loads(model['profile'])
                 if old_profile.get('reasoning_version') == REASONING_VERSION:
                     continue
