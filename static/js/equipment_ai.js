@@ -765,7 +765,7 @@
             $('ai-upload-form').hidden = panel !== 'attachment'; $('ai-csv-form').hidden = panel !== 'csv-import'; $('ai-csv-export').hidden = !exported;
             const descriptions = {
                 'csv-import': ['CSV 가져오기', '파일을 선택해 등록 전 내용을 확인하세요. 확인 버튼을 눌러야 본인 장비에 등록됩니다.'],
-                attachment: ['내 장비에 파일 첨부', '본인 장비 번호와 첨부할 파일을 선택하세요. 파일은 모델에 보내지 않고 장비관리 서버에 업로드합니다.'],
+                attachment: ['내 장비에 파일 첨부', '본인 장비 번호와 첨부할 파일을 선택하세요. 파일은 모델에 보내지 않고 nekohost 관리 채널 서버에 업로드합니다.'],
                 'csv-export': ['CSV 내보내기', '선택한 범위를 확인한 뒤 파일을 내려받으세요. 다운로드 시 현재 계정의 권한을 다시 확인합니다.']
             };
             [$('ai-file-title').textContent, $('ai-file-description').textContent] = descriptions[panel];
@@ -1152,8 +1152,8 @@
                 node.thought.textContent = message.reasoning;
                 node.details.hidden = !message.reasoning;
                 let visible = message.content;
-                if (message.job === null && /^장비관리 서버 확인 완료 \[[a-f0-9]{32}\]: /.test(visible)) {
-                    try { visible = '장비관리 서버 확인 완료\n' + resultText(JSON.parse(visible.slice(visible.indexOf(']: ') + 3))); }
+                if (message.job === null && /^(?:nekohost 관리 채널|장비관리) 서버 확인 완료 \[[a-f0-9]{32}\]: /.test(visible)) {
+                    try { visible = 'nekohost 관리 채널 서버 확인 완료\n' + resultText(JSON.parse(visible.slice(visible.indexOf(']: ') + 3))); }
                     catch (_) { visible = '처리 결과를 불러오지 못했습니다. 확인 카드를 다시 열어 주세요.'; }
                 }
                 node.mailComplete = Boolean(job?.source?.mail_translation && job.state === 'done');
@@ -1210,7 +1210,7 @@
             const title = document.createElement('h3'); title.textContent = labels[proposal.operation] || '작업 내용 확인';
             const note = document.createElement('p');
             const applied = proposal.state === 'applied';
-            note.textContent = applied ? '장비관리 서버에서 처리한 실제 결과입니다.' : readOnly() ? '읽기 전용 대화입니다. 이 작업을 실행할 수 없습니다. 취소된 작업은 복구해도 다시 실행되지 않습니다.' : proposal.state === 'pending' ? '아직 적용되지 않았습니다. 내용을 확인한 뒤 실행해 주세요.' : proposal.state === 'superseded' ? '수정한 새 확인 카드로 대체되었습니다. 이 항목은 실행할 수 없습니다.' : '확인 기한이 만료되었거나 취소된 항목입니다. 새로 요청해 주세요.';
+            note.textContent = applied ? 'nekohost 관리 채널 서버에서 처리한 실제 결과입니다.' : readOnly() ? '읽기 전용 대화입니다. 이 작업을 실행할 수 없습니다. 취소된 작업은 복구해도 다시 실행되지 않습니다.' : proposal.state === 'pending' ? '아직 적용되지 않았습니다. 내용을 확인한 뒤 실행해 주세요.' : proposal.state === 'superseded' ? '수정한 새 확인 카드로 대체되었습니다. 이 항목은 실행할 수 없습니다.' : '확인 기한이 만료되었거나 취소된 항목입니다. 새로 요청해 주세요.';
             const list = document.createElement('dl');
             let payload = {}, before = {};
             try { payload = JSON.parse(proposal.payload); before = JSON.parse(proposal.before_json); } catch (_) { note.textContent = '확인 내용을 읽지 못했습니다.'; }

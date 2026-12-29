@@ -1,5 +1,5 @@
 {% extends 'miniserver_frame.html' %}
-{% block title %}AI 도우미 · 장비관리{% endblock %}
+{% block title %}AI 도우미 · nekohost 관리 채널{% endblock %}
 {% block page_title %}AI 도우미{% endblock %}
 {% block page_title_icon %}<span id="ai-header-status" class="ai-header-status" data-state="checking" role="img" tabindex="0" title="AI 연결 상태 확인 중" aria-label="AI 연결 상태 확인 중">✦</span>{% endblock %}
 {% block container_class %}assistant-container{% endblock %}
@@ -11,7 +11,7 @@
 [Impact] The neutral first paint omits the title and welcome until history is known. Native details preserve selection/refresh state; compact input uses account-specific keyboard metadata without a visible shortcut/model-change footer, and stopped requests retain their original failure cause with a read-only state check.
 -->
 <link rel="stylesheet" href="{{ url_for('static',filename='css/equipment_ai.css') }}">
-<section id="equipment-ai" data-entry="loading" aria-busy="true" data-csrf="{{ assistant_csrf }}" data-enter-action="{{ assistant_enter_action|default('send') }}" aria-label="장비관리 AI 도우미">
+<section id="equipment-ai" data-entry="loading" aria-busy="true" data-csrf="{{ assistant_csrf }}" data-enter-action="{{ assistant_enter_action|default('send') }}" aria-label="nekohost 관리 채널 AI 도우미">
   <aside class="ai-sidebar" id="ai-sidebar" aria-label="나의 대화">
     <div class="ai-sidebar-heading"><span class="ai-brand-mark" aria-hidden="true">✦</span><strong>AI 도우미</strong><span class="ai-private">개인 대화</span></div>
     <button type="button" id="ai-new" class="ai-button ai-new"><span aria-hidden="true">＋</span> 새 대화</button>
@@ -35,7 +35,7 @@
     <div class="ai-scroll" id="ai-scroll" tabindex="0" aria-label="대화 내용">
       <div id="ai-entry" class="ai-entry"><span id="ai-entry-text" role="status">대화를 불러오는 중입니다.</span><button type="button" class="ai-button" id="ai-entry-retry" hidden>다시 불러오기</button></div>
       <div id="ai-welcome" class="ai-welcome" hidden>
-        <span class="ai-welcome-mark" aria-hidden="true">✦</span><p class="ai-eyebrow">장비관리 AI 도우미</p>
+        <span class="ai-welcome-mark" aria-hidden="true">✦</span><p class="ai-eyebrow">nekohost 관리 채널 AI 도우미</p>
         <h3>어떤 일을 도와드릴까요?</h3><p class="ai-welcome-description">내 장비를 찾아보고, 정보를 정리하고, 필요한 신청을 준비하세요.<br>궁금한 점을 편하게 물어보셔도 됩니다.</p>
         <div class="ai-suggestions">
           <button type="button" hidden data-prompt="내 장비 중 보증 기한이 가까운 장비를 찾아줘." data-tool="search_equipment" data-own="true"><span>내 장비 살펴보기</span><small>보유 장비와 관리 기한 확인</small><b aria-hidden="true">↗</b></button>

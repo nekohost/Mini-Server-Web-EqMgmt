@@ -201,7 +201,7 @@ def install_assistant(app, services):
             for role in ('admin','user'):
                 db.execute("INSERT OR IGNORE INTO role_menu_permissions(Role,MenuCode,IsAllowed,UpdatedAt) VALUES(?,'equipment_ai',1,?)",(role,now))
             admin_logs.register_admin_menu(db, 'equipment_ai_settings', 'AI 연결 관리', '/admin/ai/providers',
-                                           '장비관리 AI 연결·공개 모델 관리', 52, now)
+                                           'nekohost 관리 채널 AI 연결·공개 모델 관리', 52, now)
             admin_logs.register_admin_menu(db, admin_logs.MENU, 'AI 도우미 기록', admin_logs.PAGE_URL,
                                            '사용자 질문과 최종 답변, 작업 결과와 CSV 영수증 조회', 53, now)
             db.commit()
@@ -1122,7 +1122,7 @@ def install_assistant(app, services):
             # Equipment commit is authoritative. A retry reads its receipt if this separate AI update rolls back.
             db.execute("UPDATE proposals SET state='applied',result=? WHERE id=?",(canonical(result),pid))
             display_result={k:v for k,v in result.items() if k!='replayed'}
-            record='장비관리 서버 확인 완료 ['+pid+']: '+canonical(display_result)
+            record='nekohost 관리 채널 서버 확인 완료 ['+pid+']: '+canonical(display_result)
             store.record_result(db,job,record)
             store.expire(db)
         return jsonify(success=True,result=result)

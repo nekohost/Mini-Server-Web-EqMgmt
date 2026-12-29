@@ -98,7 +98,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
     assert(!safe.querySelector('script')&&!safe.querySelector('a[href^="javascript:"]')&&safe.querySelector('a[href="/my_equipment"]'),'safe-links');
     const confirmed=document.querySelector('.ai-proposal').textContent;
     assert(confirmed.includes('장비 번호: 7')&&!confirmed.includes('internal_marker')&&!confirmed.includes('must-not-display')&&!confirmed.includes('replayed'),'confirmed-result-user-language');
-    const history=[...document.querySelectorAll('.ai-answer')].find(element=>element.textContent.includes('장비관리 서버 확인 완료')).textContent;
+    const history=[...document.querySelectorAll('.ai-answer')].find(element=>element.textContent.includes('nekohost 관리 채널 서버 확인 완료')).textContent;
     assert(history.includes('장비 번호: 7')&&!history.includes('internal_marker')&&!history.includes('c'.repeat(32)),'receipt-history-user-language');
     document.getElementById('ai-more-messages').click();
     await wait(()=>document.getElementById('ai-messages').textContent.includes('오래된 답변'));

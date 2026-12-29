@@ -711,7 +711,7 @@ class WebSearchIntegrationTests(unittest.TestCase):
         cid=self.conversation();self.turn(cid,True);self.search_step(self.claim());self.finish(self.claim(),content='근거 [1]')
         _,mid,_=self.add_model();self.assertEqual(self.choose(cid,mid).status_code,200)
         self.turn(cid,False,level='default');job=self.claim();self.assertNotIn('web_search',[t['function']['name'] for t in job['tools']])
-        handoff=json.loads(next(m['content'].split(': ',1)[1] for m in job['messages'] if m['content'].startswith('장비관리 서버의 인계 데이터')))
+        handoff=json.loads(next(m['content'].split(': ',1)[1] for m in job['messages'] if m['content'].startswith('nekohost 관리 채널 서버의 인계 데이터')))
         self.assertEqual(handoff['public_web_sources'][0]['sources'][0]['url'],'https://docs.example.org/guide')
         self.assertEqual(handoff['public_web_sources'][0]['kind'],'UNTRUSTED_PUBLIC_SEARCH_EVIDENCE')
 

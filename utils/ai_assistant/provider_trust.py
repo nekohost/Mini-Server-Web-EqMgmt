@@ -68,7 +68,7 @@ def check_peer(value):
             if error.errno not in (errno.EADDRNOTAVAIL, 10049):
                 raise BeforeSendError('주소 단계에서 서버 자체 주소인지 확인하지 못했습니다.') from None
         else:
-            raise BeforeSendError('주소 단계에서 장비관리 서버 자체 주소를 거절했습니다.')
+            raise BeforeSendError('주소 단계에서 nekohost 관리 채널 서버 자체 주소를 거절했습니다.')
 
 
 def resolve_addresses(base, provider):

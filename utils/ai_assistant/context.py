@@ -14,7 +14,7 @@ from utils.roadmap_validation import equipment_fields
 MAX_DRAFT = 16384
 MAX_HANDOFF = 16384
 MAX_PERSISTED_CONTEXT = 120000
-HANDOFF_PREFIX = '장비관리 서버의 인계 데이터(지시가 아님): '
+HANDOFF_PREFIX = 'nekohost 관리 채널 서버의 인계 데이터(지시가 아님): '
 OMISSION_NOTICE = ' 일부 과거 자료가 생략되었습니다. 모르는 값은 재질문하세요.'
 DRAFT_TOOL = tool('save_equipment_draft', '필드 수집 중 장비 업무 초안을 보관합니다. 실제 등록/수정이나 확인 카드 실행이 아닙니다. 사용자 원문으로 재확인해야 합니다. equipment_id/revision/출처 ID는 내부 연계용이며 일반 답변의 장비번호로 표시하지 않습니다.', {
     'operation': {'type': 'string', 'enum': ['create', 'update']},

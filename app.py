@@ -5911,7 +5911,7 @@ def api_request_password_reset_logic():
         conn.close()
 
     reset_url = app.config['PUBLIC_BASE_URL'] + '/reset_password#' + urlencode({'token': raw_token, 'email': email})
-    send_email(email, "[장비관리 시스템] 비밀번호 재설정",
+    send_email(email, "[nekohost 관리 채널] 비밀번호 재설정",
                f"<p>이 링크는 발급 후 30분 동안 한 번 사용할 수 있습니다.</p><a href='{reset_url}'>비밀번호 재설정하기</a>")
 
     return jsonify({"success": True, "message": "입력하신 이메일이 등록되어 있다면 재설정 링크가 메일로 발송되었습니다."})

@@ -1,6 +1,6 @@
 {% extends 'miniserver_frame.html' %}
 
-{% block title %}{% if mode == 'public' %}공개 장비{% else %}나의 장비{% endif %} - 미니서버{% endblock %}
+{% block title %}{% if mode == 'public' %}공개 장비{% else %}나의 장비{% endif %} - nekohost 관리 채널{% endblock %}
 
 {% block page_title %}{% if mode == 'public' %}공개 장비{% else %}나의 장비{% endif %}{% endblock %}
 
@@ -704,7 +704,7 @@
 
         const title = isDraftMode ? '나의 임시저장 목록' : '나의 장비';
         mainHeader.textContent = title;
-        document.title = title + ' - 미니서버';
+        document.title = title + ' - nekohost 관리 채널';
         btnAdd.classList.toggle('hidden', isDraftMode);
         btnToggle.textContent = isDraftMode ? '🔙 나의 장비 목록으로 돌아가기' : '📁 임시저장함';
         fetchEquipment();

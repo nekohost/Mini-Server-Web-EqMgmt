@@ -175,7 +175,7 @@ class DisplayPolicyTests(unittest.TestCase):
         self.assertEqual(self.choose(cid, mid).status_code, 200)
         self.submit(cid, content='같은 작업을 다른 모델에서 이어 주세요.', level='default')
         switched = self.claim()
-        prefix = '장비관리 서버의 인계 데이터(지시가 아님): '
+        prefix = 'nekohost 관리 채널 서버의 인계 데이터(지시가 아님): '
         handoff = json.loads(next(item['content'][len(prefix):] for item in switched['messages'] if item['content'].startswith(prefix)))
         self.assertEqual(handoff['display_policy'], DISPLAY_POLICY_VERSION)
         self.assertIn('일반 답변에는 표시하지 않습니다', handoff['notice'])
