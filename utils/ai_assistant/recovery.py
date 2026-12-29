@@ -25,13 +25,21 @@ CORRECTIONS = {
     'answer': (
         'nekohost 관리 채널 서버의 답변 보정 단계입니다. 앞선 응답이 종료됐지만 내용 누락 또는 출력 길이 제한으로 답변을 완결하지 못했습니다. '
         '이번 단계에는 새 도구가 없습니다. 이미 제공된 대화와 실제 도구 결과/출처로 사용자에게 답변하세요. '
-        '추가 계획이나 긴 출처 목록을 반복하지 말고 핵심 비교표와 결론을 간결하고 완결된 최종 답변으로 제공하세요. '
+        '사용자가 요청한 언어와 형식을 지키고 번역문·코드·SQL 등 요청한 결과물을 빠짐없이 제공하세요. 비교표는 필요한 경우에만 사용하세요. '
         '추론만 보내고 끝내지 마세요. 자료가 부족하거나 실행하지 못한 작업은 그 한계를 명확히 알리세요. '
         '이미 처리한 검색이나 장비 작업을 다시 실행하거나 확인 전 변경을 완료했다고 말하지 마세요.'
     ),
 }
 
-# The first deployed message remains a consumed/pending answer correction after an upgrade.
+# 진행 중인 작업도 보정을 한 번만 받도록 기존 두 버전의 저장 문구를 계속 식별한다.
+_ANSWER_V2 = (
+    'nekohost 관리 채널 서버의 답변 보정 단계입니다. 앞선 응답이 종료됐지만 내용 누락 또는 출력 길이 제한으로 답변을 완결하지 못했습니다. '
+    '이번 단계에는 새 도구가 없습니다. 이미 제공된 대화와 실제 도구 결과/출처로 사용자에게 답변하세요. '
+    '추가 계획이나 긴 출처 목록을 반복하지 말고 핵심 비교표와 결론을 간결하고 완결된 최종 답변으로 제공하세요. '
+    '추론만 보내고 끝내지 마세요. 자료가 부족하거나 실행하지 못한 작업은 그 한계를 명확히 알리세요. '
+    '이미 처리한 검색이나 장비 작업을 다시 실행하거나 확인 전 변경을 완료했다고 말하지 마세요.'
+)
+
 _ANSWER_V1 = (
     'nekohost 관리 채널 서버의 답변 보정 단계입니다. 앞선 응답은 종료됐지만 사용자에게 보여 줄 답변 내용이 비어 있었습니다. '
     '이번 단계에는 새 도구가 없습니다. 이미 제공된 대화와 실제 도구 결과/출처로 사용자에게 답변하세요. '
@@ -45,7 +53,7 @@ def _message_phase(message):
     for phase, content in CORRECTIONS.items():
         if message == {'role': 'system', 'content': content}:
             return phase
-    return 'answer' if message == {'role': 'system', 'content': _ANSWER_V1} else None
+    return 'answer' if any(message == {'role': 'system', 'content': text} for text in (_ANSWER_V1, _ANSWER_V2)) else None
 
 
 def _context(job):

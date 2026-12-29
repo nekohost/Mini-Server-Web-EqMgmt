@@ -561,6 +561,7 @@
         let lifecycleBusy = false, lifecycleIntent = false, syncingLifecycle = false, dialogResolve = null, dialogFocus = null, lifecycleChannel = null, invalidationPending = false;
         let modelChoices = [], modelId = null, defaultModel = null, modelRevision = 0, modelUnavailable = false, changingModel = false, openingConversation = false, unattributedSelection = false, capabilities = null;
         let inventoryReady = false, loadingModels = false, modelsPromise = null, inventoryError = '', currentNoticeSource = null, submitting = false;
+        let inventoryExpires = 0, inventoryTimer = null, draftSelectionEdited = false;
         let entryState = 'loading', entryGeneration = 0, entryRetry = null, uncertainFirst = null;
         const hasDestination = () => entryState === 'draft' || entryState === 'ready';
         const canSteer = () => !openingConversation || !hasDestination();
@@ -840,7 +841,9 @@
             const fragment = document.createDocumentFragment();
             for (const model of modelChoices) {
                 const option = document.createElement('option'); option.value = model.id;
-                option.textContent = `${model.provider} / ${model.label}`;
+                const serving = model.serving && model.available;
+                option.textContent = `${serving ? '🟢 ' : ''}${model.provider} / ${model.label}${serving ? ' · 서빙 중' : ''}`;
+                if (serving) option.className = 'ai-serving-option';
                 option.disabled = !model.available; fragment.append(option);
             }
             const model = modelChoices.find(item => item.id === modelId);
@@ -848,7 +851,12 @@
                 const missing = document.createElement('option'); missing.value = modelId; missing.textContent = '이 대화의 이전 모델 · 현재 제공되지 않음'; missing.disabled = true; fragment.append(missing);
             }
             $('ai-model').replaceChildren(fragment); $('ai-model').value = modelId || '';
-            $('ai-model').title = model ? `${model.provider} / ${model.label}` : modelId ? '이 대화의 이전 모델 · 현재 제공되지 않음' : '사용 가능한 모델 없음';
+            const selectedServing = Boolean(model?.serving && model.available);
+            $('ai-model').classList.toggle('ai-serving-selected', selectedServing);
+            $('ai-model').title = model ? `${model.provider} / ${model.label}${model.serving ? ' · 서빙 중' : ''}` : modelId ? '이 대화의 이전 모델 · 현재 제공되지 않음' : '사용 가능한 모델 없음';
+            // 좁은 기본 선택 상자가 자른 이름은 펼친 패널 안에서만 원문으로 보여 준다.
+            $('ai-serving-model').hidden = !selectedServing;
+            $('ai-serving-model').textContent = selectedServing ? $('ai-model').title : '';
             const levels = model && model.available ? model.levels || [] : [];
             const options = document.createDocumentFragment();
             const unsupported = document.createDocumentFragment();
@@ -911,7 +919,10 @@
                     if (disposed) return;
                     const firstInventory = !inventoryReady;
                     inventoryReady = true; modelChoices = result.models; defaultModel = result.default_model;
-                    if (!modelId) { modelId = result.default_model; const model = modelChoices.find(item => item.id === modelId); modelControls(initialLevel(model)); }
+                    scheduleInventoryExpiry();
+                    if (!modelId || (!conversation && entryState === 'draft' && !draftSelectionEdited && !submitting && !uncertainFirst && !$('ai-input').value && !openingConversation)) {
+                        modelId = defaultModel; const model = modelChoices.find(item => item.id === modelId); modelControls(initialLevel(model));
+                    }
                     else modelControls(firstInventory && conversationMeta ? conversationMeta.next_level : undefined);
                     notice('', 'inventory');
                 } catch (error) {
@@ -923,6 +934,40 @@
                 }
             })();
             return modelsPromise;
+        }
+
+        // 시간 경과만으로 세션을 연장하지 않는다. 표시를 만료시키고 사용자가 다시 열 때 조회한다.
+        function scheduleInventoryExpiry() {
+            clearTimeout(inventoryTimer);
+            const received = Date.now();
+            inventoryExpires = received + 60000;
+            for (const item of modelChoices) {
+                if (!item.online) continue;
+                item.expires = received + Math.max(0, item.fresh_for ?? 60) * 1000;
+                inventoryExpires = Math.min(inventoryExpires, item.expires);
+            }
+            function expire() {
+                if (disposed) return;
+                const now = Date.now();
+                let changed = false, next = Infinity;
+                for (const item of modelChoices) {
+                    if (!item.online) continue;
+                    if (item.expires > now) { next = Math.min(next, item.expires); continue; }
+                    item.serving = false; item.online = false; changed = true;
+                }
+                if (changed) {
+                    // 다른 연결의 유효한 증거는 보존한다. 선택된 모델·추론 수준은 바꾸지 않는다.
+                    modelChoices.sort((a, b) => Number(b.serving) - Number(a.serving) || Number(b.online) - Number(a.online));
+                    modelControls();
+                }
+                if (Number.isFinite(next)) inventoryTimer = setTimeout(expire, Math.max(1, next - now));
+            }
+            expire();
+        }
+        function refreshStaleInventory() {
+            if (inventoryReady && Date.now() >= inventoryExpires && !disposed) {
+                loadModels().catch(error => { if (!disposed) notice(error.message, 'inventory'); });
+            }
         }
 
         /** [Role] Persists next-turn selection with optimistic concurrency and clears only its own recovered notice; an in-flight request is unaffected. */
@@ -1420,6 +1465,7 @@
             ++selection; clearTimeout(timer); conversation = null; conversationMeta = null; conversationView = 'active'; activeJob = null; nextBefore = null;
             disposePresenters(); nodes.clear(); streams.clear(); cards.clear(); requestKey = null;
             openingConversation = false; modelId = defaultModel; modelRevision = 0; unattributedSelection = false;
+            draftSelectionEdited = false;
             $('ai-messages').replaceChildren(); $('ai-proposals').replaceChildren(); setConversationTitle('새로운 대화');
             showEntry('draft');
             $('ai-welcome').hidden = false; $('ai-progress').hidden = true; $('ai-progress').dataset.state = ''; $('ai-more-messages').hidden = true;
@@ -1923,6 +1969,7 @@
                 renderConversations();
             }
             $('ai-sidebar').classList.remove('is-open'); $('ai-menu-toggle').setAttribute('aria-expanded', 'false');
+            refreshStaleInventory();
             if (focus) $('ai-input').focus();
         }
 
@@ -1975,7 +2022,11 @@
         $('ai-input').addEventListener('input', () => { requestKey = null; fitInputHeight($('ai-input')); });
         $('ai-level').addEventListener('change', () => { if (readOnly() || lifecycleBusy || openingConversation || changingModel) return; requestKey = null; $('ai-level-help').textContent = reasoningHelp[$('ai-level').value] || ''; saveSelection().catch(error => { modelUnavailable = true; $('ai-send').disabled = true; notice(error.message, 'selection'); }); });
         $('ai-model').addEventListener('change', () => { if (openingConversation || changingModel || readOnly() || lifecycleBusy) return; modelId = $('ai-model').value; const model = modelChoices.find(item => item.id === modelId); modelControls(initialLevel(model)); saveSelection().catch(error => { modelUnavailable = true; $('ai-send').disabled = true; notice(error.message, 'selection'); }); });
+        for (const id of ['ai-model', 'ai-level']) $(id).addEventListener('change', () => { if (!conversation) draftSelectionEdited = true; });
+        $('ai-model-settings').addEventListener('toggle', () => { if ($('ai-model-settings').open) refreshStaleInventory(); });
+        $('ai-model').addEventListener('focus', refreshStaleInventory);
         $('ai-model-refresh').addEventListener('click', () => loadModels().catch(error => notice(error.message, 'inventory')));
+        window.addEventListener('pagehide', () => clearTimeout(inventoryTimer), { once: true });
         /** [MINI-COMMENT: ASSISTANT.CLIENT.COMPOSER] [EN rev.5]
          * [Role] Shares keyboard/button submission guards and keeps any draft entered after the accepted snapshot.
          * [Dependencies] Current owner/model/lifecycle state, a synchronous submission latch and the idempotent turns endpoint.

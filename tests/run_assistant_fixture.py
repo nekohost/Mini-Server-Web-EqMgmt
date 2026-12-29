@@ -25,7 +25,7 @@ def main():
     parser.add_argument('--artifact-dir',help='Create new screenshot artifacts under this project Reports directory.')
     parser.add_argument('--summary-only',action='store_true',help='Keep check names and failures while suppressing routine fixture logs.')
     parser.add_argument('--tmpfs-fixtures',action='store_true',help='Use private Linux tmpfs for disposable functional fixtures; never changes SQLite durability settings.')
-    parser.add_argument('--browser-width',type=int,action='append',default=[],choices=[320,360,384,390,412,430,760,761,820,1425,1440])
+    parser.add_argument('--browser-width',type=int,action='append',default=[],choices=[320,360,384,390,412,430,760,761,820,1023,1024,1425,1440])
     parser.add_argument('--browser-theme',action='append',default=[],choices=['light','dark'])
     parser.add_argument('--browser-target',choices=['all','legacy','admin','chat','ui','portal','popup-short','viewport','disclosure','polish','polish-layout','polish-lifecycle','polish-stream','status-banner','web-search','recovery','input-preferences','hitbox','fold7','stream-follow','connection-redesign'],default='all')
     args=parser.parse_args()

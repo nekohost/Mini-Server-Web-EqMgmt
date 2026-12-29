@@ -119,6 +119,7 @@
 
     /** [Role] Keeps unresolved writes from being accidentally repeated and prevents a second tracked probe. */
     function applyRestrictions() {
+        $('provider-default').disabled = busy || Boolean(pending) || !state;
         $('provider-reconcile').hidden = !pending; $('provider-dismiss-pending').hidden = !pending;
         $('provider-reconcile').disabled = busy; $('provider-dismiss-pending').disabled = busy;
         controls.querySelectorAll('[data-mutation]').forEach(node => {
@@ -168,6 +169,17 @@
 
     /** [Role] Displays safe registry metadata and preserves the selected opaque provider ID. */
     function render() {
+        const preference = $('provider-default');
+        preference.replaceChildren(new Option('자동', ''));
+        for (const item of state.providers) {
+            if (!item.revision || item.retired || !item.enabled) continue;
+            preference.append(new Option(item.name, item.id));
+        }
+        if (state.default_provider && ![...preference.options].some(option => option.value === state.default_provider)) {
+            const inactive = new Option('사용 중지된 연결 · 자동 선택 중', state.default_provider);
+            inactive.disabled = true; preference.append(inactive);
+        }
+        preference.value = state.default_provider || '';
         $('provider-encryption').textContent = state.encryption_configured ? '독립 암호화 키 설정됨' : 'API 키 저장 전 서버의 독립 암호화 키 설정 필요';
         $('provider-list').replaceChildren();
         for (const provider of state.providers) {
@@ -176,7 +188,8 @@
             const name = document.createElement('strong'); name.textContent = provider.name; button.append(name);
             const chips = document.createElement('span'); chips.className = 'provider-chips';
             chips.append(badge(info.state, provider.retired || provider.last_error ? 'bad' : provider.enabled && provider.revision ? 'ok' : 'muted'));
-            if (!provider.retired && provider.revision) chips.append(badge('서빙 ' + info.serving, 'ok'));
+            if (state.default_provider === provider.id) chips.append(badge('기본 프로바이더', 'info'));
+            if (!provider.retired && provider.revision) chips.append(badge('제공 ' + info.serving, 'ok'));
             if (!provider.retired && info.needsTest) chips.append(badge('시험 필요 ' + info.needsTest, 'warn'));
             if (provider.candidate) chips.append(badge('변경 적용 대기', 'warn'));
             button.append(chips);
@@ -237,7 +250,7 @@
         // A connection that was never applied has no served models yet; its overview shows the pending steps.
         $('provider-tab-overview').disabled = !current;
         $('provider-tab-models').disabled = !current || !current.revision;
-        $('provider-tab-models').textContent = current && current.revision ? '서빙 모델 ' + summary(current).serving : '서빙 모델';
+        $('provider-tab-models').textContent = current && current.revision ? '제공 모델 ' + summary(current).serving : '제공 모델';
         setTab(!current ? 'settings' : activeTab === 'models' && !current.revision ? 'overview' : activeTab);
         renderOverview(current);
         renderTrust(current);
@@ -721,8 +734,30 @@
         finally { setBusy(false); }
         await resultDialog(error ? '목록 조회 실패' : '목록 조회 완료', error ? error.message + ' 기존 목록과 입력은 유지했습니다.' : '현재 연결과 모델 설정을 불러왔습니다.', { focus });
     }
-    controls.addEventListener('input', () => { dirty = true; });
-    controls.addEventListener('change', () => { dirty = true; });
+    // 독립적인 기본값 저장 때문에 편집 중인 연결 설정을 잃지 않도록 한다.
+    $('provider-default-form').addEventListener('submit', async event => {
+        event.preventDefault();
+        if (!state || busy || pending || dialog.open) return;
+        if (dirty) {
+            await resultDialog('편집 중인 설정이 있습니다', '연결 또는 모델 설정을 먼저 저장하거나 새로고침한 후 기본 프로바이더를 지정해 주세요.');
+            return;
+        }
+        const id = $('provider-default').value || null;
+        const connection = state.providers.find(item => item.id === id);
+        const payload = { provider_id: id, previous: state.default_provider || null, revision: connection?.revision ?? null };
+        await mutate({ loading: '기본 프로바이더 저장 중입니다...', title: '기본 프로바이더 저장 완료',
+            success: '새 대화에 ' + (connection ? connection.name : '자동 선택') + ' 기준을 적용했습니다. 기존 대화의 모델은 유지됩니다.',
+            send: () => api('/api/admin/ai/providers/default', payload),
+            verify: async () => {
+                const fresh = await api('/api/admin/ai/providers');
+                return { fresh, message: (fresh.default_provider || null) === id ? '저장하려던 기본 프로바이더와 일치합니다.' : '현재 기본 프로바이더가 다릅니다. 목록을 확인해 주세요.' };
+            } });
+    });
+    function markEditorDirty(event) {
+        if (event.target !== $('provider-default')) dirty = true;
+    }
+    controls.addEventListener('input', markEditorDirty);
+    controls.addEventListener('change', markEditorDirty);
     $('provider-new').addEventListener('click', () => switchEditor(null));
     $('provider-reload').addEventListener('click', reload);
     $('provider-reconcile').addEventListener('click', reconcile);

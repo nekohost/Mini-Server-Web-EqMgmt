@@ -205,7 +205,9 @@ def record_proof(db, route, profile, actor):
                            (canonical(proposed),model['id']))
     # Display fields (name/manual/order) are owned by the provider row and were applied when saved; cutover
     # changes only the route revision and enabled state, so a rename made while waiting is never reverted.
-    db.execute('''UPDATE ai_providers SET revision=?,enabled=?,last_checked=?,last_error=NULL
-        WHERE id=?''', (revision,cand['enabled'],now,pid))
+    # 승격 이전에 확인한 목록은 그 조회 시각부터만 유효하다. 긴 시험 뒤 첫 조회는 즉시 갱신한다.
+    db.execute('''UPDATE ai_providers SET revision=?,enabled=?,last_checked=(
+        SELECT observed FROM ai_provider_activity WHERE provider=? AND revision=?),last_error=NULL
+        WHERE id=?''', (revision,cand['enabled'],pid,revision,pid))
     db.execute('DELETE FROM ai_provider_candidates WHERE provider=?', (pid,))
     audit(db, pid, revision, actor, 'activated')

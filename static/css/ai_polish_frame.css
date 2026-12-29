@@ -1,5 +1,5 @@
 /* [MINI-COMMENT: FRAME.POLISH] [EN rev.1]
- * [Role] Keeps two navigation rows on each side and shares semantic assistant colors between the status star and trash actions.
+ * [Role] Uses one row on wide screens and compact navigation groups on smaller ones.
  * [Dependencies] miniserver_frame.html's dedicated heading slot and the existing navigation/session/theme controls.
  * [Impact] Visual wrapping never creates a third action row; long names retain complete accessible titles and focus targets.
  */
@@ -16,6 +16,20 @@
 .ai-header-status[data-state=waiting_other]{color:var(--ai-semantic-waiting)}
 .ai-header-status[data-state=unavailable]{color:var(--ai-semantic-danger)}
 .ai-header-status:focus-visible{outline:2px solid currentColor;outline-offset:3px;border-radius:4px}
+/* 넓은 화면에서는 좌우 동작을 제목과 같은 줄에 두고 긴 항목만 줄인다. */
+@media(min-width:1024px){
+ .app-nav-polish .app-nav-row{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);min-height:3.25rem;padding-block:.5rem}
+ .app-nav-polish .app-nav-history,.app-nav-polish .app-nav-controls{flex-direction:row;align-items:center;gap:.375rem}
+ .app-nav-polish .app-nav-controls{justify-content:flex-end;justify-self:end}
+ .app-nav-polish .app-nav-tools,.app-nav-polish .app-nav-account{gap:.375rem;flex-wrap:nowrap}
+ .app-nav-polish .app-nav-tools{flex:none}
+ .app-nav-polish .app-nav-link>span,.app-nav-polish .app-nav-nickname{min-width:0}
+ .app-nav-polish .app-nav-account,.app-nav-polish .app-nav-user,.app-nav-polish .app-nav-history{min-width:0}
+ .app-nav-polish .app-nav-heading{max-width:min(20rem,22vw)}
+ .app-nav-polish .app-nav-link>span,.app-nav-polish .app-nav-title,.app-nav-polish .app-nav-nickname{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .app-nav-polish .app-nav-user,.app-nav-polish .app-nav-tools #session-timer-badge{flex-wrap:nowrap;white-space:nowrap}
+ .app-nav-polish .app-nav-role,.app-nav-polish .app-nav-logout{flex:none}
+}
 @media(max-width:599px){
  .app-nav-polish .app-nav-row{column-gap:.25rem}
  .app-nav-polish .app-nav-heading{width:100%;max-width:100%;gap:3px}

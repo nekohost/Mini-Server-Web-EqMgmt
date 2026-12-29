@@ -110,9 +110,14 @@ function runAiPolishLayoutFixture(server,cid,modelId,jid,sleep,theme) {
             const user=nav.querySelector('.app-nav-user'),nickname='매우 긴 계정 이름과 소속 부서 표시';user.querySelector('.app-nav-nickname').textContent=nickname;user.title=nickname+' · 내 정보로 이동';user.setAttribute('aria-label',user.title);await settle();
             const checkNav=name=>{
                 const current=geometry(),tools=rect(nav.querySelector('.app-nav-tools')),account=rect(nav.querySelector('.app-nav-account')),main=rect($('main-menu-link')),history=rect(nav.querySelector('.app-nav-history'));
-                assert(current.links.right<=current.heading.left+1&&current.heading.right<=current.controls.left+1&&!overlaps(tools,account)&&tools.bottom<=account.top+1,name+'-left-center-right-and-two-control-rows-do-not-overlap');
-                assert(Math.abs(main.top+main.height/2-history.top-history.height/2)<=1&&rect($('smart-back-btn')).bottom<=rect($('parent-menu-link')).top+1,name+'-main-stays-centered-beside-two-history-rows');
-                assert(['main-menu-link','smart-back-btn','parent-menu-link'].every(id=>{const node=$(id),label=node.querySelector('span'),style=getComputedStyle(label);return style.webkitLineClamp==='2'&&label.clientHeight<=parseFloat(style.lineHeight)*2+1&&node.title===longName&&node.getAttribute('aria-label')===longName;}),name+'-long-menu-labels-clamp-at-two-lines-and-retain-full-names');
+                const wide=innerWidth>=1024,back=rect($('smart-back-btn')),parent=rect($('parent-menu-link'));
+                assert(current.links.right<=current.heading.left+1&&current.heading.right<=current.controls.left+1&&!overlaps(tools,account)&&(wide?tools.right<=account.left+1:tools.bottom<=account.top+1),name+'-left-center-right-and-control-groups-do-not-overlap');
+                assert(Math.abs(main.top+main.height/2-history.top-history.height/2)<=1&&(wide?back.right<=parent.left+1:back.bottom<=parent.top+1),name+'-main-stays-centered-beside-history');
+                if(wide){
+                    const row=[main,back,parent,current.heading,tools,account];
+                    assert(row.every((box,index)=>box.width>0&&Math.abs(box.top+box.height/2-current.nav.top-current.nav.height/2)<=1&&(!index||row[index-1].right<=box.left+1)),name+'-wide-header-one-row');
+                }
+                assert(['main-menu-link','smart-back-btn','parent-menu-link'].every(id=>{const node=$(id),label=node.querySelector('span'),style=getComputedStyle(label);return (wide?style.whiteSpace==='nowrap'&&style.textOverflow==='ellipsis':style.webkitLineClamp==='2')&&label.clientHeight<=parseFloat(style.lineHeight)*(wide?1:2)+1&&node.title===longName&&node.getAttribute('aria-label')===longName;}),name+'-long-menu-labels-clamp-and-retain-full-names');
                 assert(document.documentElement.scrollWidth<=innerWidth+1&&current.controls.right<=innerWidth+1,name+'-navigation-stays-within-viewport');
             };
             checkNav('long-labels');layout.longNavigation=geometry();

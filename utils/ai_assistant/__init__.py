@@ -29,6 +29,7 @@ from .policy import (AssistantError, DEFAULT_LEVEL, ERROR_REASONS, LEGACY_LEVELS
                      opaque, stream_text, text, validate_schema, normalized_tool_arguments)
 from .store import Store
 from .providers import Registry, PROTOCOL, public_source
+from .serving import FRESH_SECONDS
 from . import access_ip_review, admin_logs, provider_candidates
 from .provider_trust import BeforeSendError, RevisionPolicy
 from .reasoning import VERSION as REASONING_VERSION, normalize_profile
@@ -578,7 +579,7 @@ def install_assistant(app, services):
         browser()
         if enabled(app.config['USER_AI_MODEL_DISCOVERY']):
             with store.db() as db:
-                ids=[r[0] for r in db.execute('SELECT id FROM ai_providers WHERE enabled=1 AND retired=0 AND (last_checked IS NULL OR last_checked<?)',(time.time()-60,))]
+                ids=[r[0] for r in db.execute('SELECT id FROM ai_providers WHERE enabled=1 AND retired=0 AND revision>0 AND (last_checked IS NULL OR last_checked<=?)',(time.time()-FRESH_SECONDS,))]
             for pid in ids:
                 try:
                     registry.discover(pid)
@@ -631,6 +632,20 @@ def install_assistant(app, services):
             pid,applied=registry.save_with_status(body(),actor=actor['UserId'])
             return jsonify(success=True,id=pid,applied=applied),201
         return jsonify(success=True,**registry.admin_list())
+
+    @bp.post('/api/admin/ai/providers/default')
+    @login
+    def admin_provider_default():
+        """신규 대화의 기본 연결만 설정한다. 기존 선택과 접수된 작업은 건드리지 않는다."""
+        administrator(True)
+        fields = ('provider_id', 'previous', 'revision')
+        data = object_only(body(), fields, fields)
+        pid = None if data['provider_id'] is None else opaque(data['provider_id'])
+        previous = None if data['previous'] is None else opaque(data['previous'])
+        if pid is None and data['revision'] is not None:
+            raise AssistantError('자동 선택에는 연결 버전을 지정하지 마세요.')
+        registry.set_default_provider(pid, previous, data['revision'])
+        return jsonify(success=True, default_provider=pid)
 
     @bp.post('/api/admin/ai/providers/<pid>')
     @login
@@ -1208,7 +1223,7 @@ def install_assistant(app, services):
                 elif search_active and rem_searches == 0:
                     text_out += f'\n현재 요청의 남은 웹 검색 횟수:0/{MAX_SEARCHES}. 이미 수행한 검색 출처로 답하고 확인 한계를 알리세요. 추가 검색 도구는 제공하지 않습니다.'
                 elif route.get('web_search_allowed') is True and not search_active and search_mode(route) == 'auto':
-                    text_out += '\n현재 요청은 AI가 외부 검색 없이 처리하기로 결정했습니다. 검색을 했다고 주장하지 말고 기존 대화/장비 업무 도구로 처리하세요.'
+                    text_out += '\n현재 요청은 AI가 외부 검색 없이 처리하기로 결정했습니다. 검색을 했다고 주장하지 말고 주어진 정보와 지식으로 답하세요. 장비 업무에만 장비 도구를 사용하세요.'
                 elif search_active and domain.search_service.available:
                     text_out += '\n현재 요청 웹 검색: ' + ('허용됨. ' + ('반드시 web_search로 공개 키워드를 실제 검색한 뒤 답변하세요.' if rem_searches == MAX_SEARCHES else '이미 받은 실제 출처를 우선 사용하고 필요한 경우에만 추가 검색하세요.') + ' 비공개 정보가 필요하면 검색하지 말고 중단 사유를 알리세요.' if search_mode(route) == 'required' else '자동. 질문 맥락상 최신 사실·외부 근거·공개 저장소/이슈 확인이 필요할 때 web_search를 사용하세요. 인사·일반 설명·내 장비 업무에 검색을 강제하지 마세요.')
                     text_out += f'\n현재 요청의 남은 웹 검색 횟수:{rem_searches}/{MAX_SEARCHES}. 한 단계에 검색 하나만 요청하세요. 미실행 제어 결과는 검색 근거가 아닙니다.'
@@ -1218,9 +1233,9 @@ def install_assistant(app, services):
                 elif sources_present:
                     text_out += '\n현재 웹 검색 서비스를 추가로 사용할 수 없습니다. 추가 검색을 요청하지 말고 이미 수행한 검색 출처로 답하고 확인 한계를 알리세요.'
                 else:
-                    text_out += '\n현재 요청 웹 검색: 사용 불가. 외부 검색을 수행하거나 검색했다고 주장하지 말고 현재 접수/모델/서버에서 검색이 제공되지 않음을 알리세요. 검색 버튼을 켜라고 안내하지 마세요.'
+                    text_out += '\n현재 요청 웹 검색: 사용 불가. 검색했다고 주장하지 마세요. 검색이 필요한 질문에만 제한을 알리고 확인 가능한 범위에서 답하세요. 검색 버튼을 켜라고 안내하지 마세요.'
                 if not route['profile'].get('tools'):
-                    text_out += '\n이 모델은 대화 전용입니다. 장비 작업 제안 도구를 호출하지 말고 업무 가능 모델 선택/수동 화면을 안내하세요.'
+                    text_out += '\n이 모델은 대화 전용입니다. 일반 질문·번역·코드·SQL 작성은 직접 답하세요. 실제 장비 조회나 변경을 원할 때만 업무 가능 모델 선택/수동 화면을 안내하세요.'
                 if phase is not None:
                     text_out += '\n' + CORRECTIONS[phase]
                 return text_out

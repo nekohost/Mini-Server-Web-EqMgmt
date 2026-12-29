@@ -21,6 +21,12 @@ cancel action; stored records absent from the inventory live on the separate arc
   </div>
   <div id="provider-controls">
   <div class="provider-toolbar app-toolbar app-toolbar-buttons"><button id="provider-new" type="button">연결 추가</button><button id="provider-reload" type="button">새로고침</button><a id="provider-archive-link" class="provider-link-button" href="/admin/ai/models/archive">저장된 모델 기록</a><span id="provider-encryption"></span></div>
+  <form id="provider-default-form" class="provider-default-form">
+    <label for="provider-default">새 대화 기본 프로바이더</label>
+    <select id="provider-default" aria-describedby="provider-priority" disabled><option value="">자동</option></select>
+    <button type="submit" id="provider-default-save" data-mutation="true" disabled>기본값 저장</button>
+    <span id="provider-priority">서빙 중 → 온라인 → 상태 미확인 순으로 선택합니다. 같은 상태에서는 기본 프로바이더, 기본 모델, 공개 순서를 따릅니다.</span>
+  </form>
   <div class="provider-workspace">
     <nav id="provider-list" aria-label="AI 연결 목록"></nav>
     <div class="provider-main">
@@ -28,7 +34,7 @@ cancel action; stored records absent from the inventory live on the separate arc
       <div id="provider-tabs" class="provider-tabs" role="tablist" aria-label="연결 관리 구역">
         <button type="button" role="tab" id="provider-tab-overview" data-tab="overview" aria-controls="provider-panel-overview">개요</button>
         <button type="button" role="tab" id="provider-tab-settings" data-tab="settings" aria-controls="provider-panel-settings">연결 설정</button>
-        <button type="button" role="tab" id="provider-tab-models" data-tab="models" aria-controls="provider-panel-models">서빙 모델</button>
+        <button type="button" role="tab" id="provider-tab-models" data-tab="models" aria-controls="provider-panel-models">제공 모델</button>
       </div>
 
       <section id="provider-panel-overview" class="provider-panel" role="tabpanel" aria-labelledby="provider-tab-overview">
@@ -85,7 +91,7 @@ cancel action; stored records absent from the inventory live on the separate arc
 
       <section id="provider-panel-models" class="provider-panel" role="tabpanel" aria-labelledby="provider-tab-models" hidden>
         <section id="provider-models-panel">
-          <div class="provider-toolbar app-toolbar app-toolbar-buttons"><h3>서빙 모델</h3><button type="button" id="provider-discover">모델 목록 확인</button></div>
+          <div class="provider-toolbar app-toolbar app-toolbar-buttons"><h3>제공 모델</h3><button type="button" id="provider-discover">모델 목록 확인</button></div>
           <p id="provider-status"></p>
           <p class="provider-hint">현재 연결이 목록으로 제공하는 모델만 표시합니다. 목록에 있다는 사실이 메모리 적재나 기능 호환을 보장하지는 않으며, 기능 시험을 통과한 공개 모델만 사용자가 호출할 수 있습니다. 행을 눌러 설정을 펼치세요.</p>
           <div id="provider-models" class="provider-model-list"></div>

@@ -109,7 +109,8 @@ def fake_provider(case=None, *, models=None, reject=False, address='192.168.0.51
             if peer.reject:
                 self.send_header('Location','http://169.254.169.254/latest/meta-data/')
             self.end_headers()
-            self.wfile.write(canonical({'data':peer.models}).encode())
+            data = getattr(peer, 'props', {}) if self.path == '/props' else {'data':peer.models}
+            self.wfile.write(canonical(data).encode())
 
         def do_POST(self):
             payload=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -267,7 +268,10 @@ class ProviderTests(unittest.TestCase):
         choices = self.client.get('/api/ai/models').get_json()
         self.assertEqual({m['id'] for m in choices['models']}, keep | {other_mid})
         self.assertEqual(sum(bool(m['available']) for m in choices['models'] if m['id'] in keep), 4)
-        self.assertEqual(choices['default_model'], LEGACY_MODEL)
+        # 새 대화만 온라인 연결을 우선한다. 기존 대화와 관리자가 지정한 모델은 그대로 남는다.
+        self.assertEqual(choices['default_model'], other_mid)
+        self.assertEqual(self.registry.admin_list()['default_model'], LEGACY_MODEL)
+        self.assertEqual(self.client.get(history_path).get_json()['conversation']['selection_id'], LEGACY_MODEL)
         self.assertGreaterEqual(self.choose(cid, next(iter(hide))).status_code, 400)
         self.assertEqual(self.client.get(history_path).get_json()['messages'], history)
 
@@ -415,8 +419,8 @@ class ProviderTests(unittest.TestCase):
         [Dependencies] Isolated Linux fixtures and temporary synthetic data; no production application or database.
         [Impact] Detects regressions without production data changes or real model calls.
         """
-        _,mid,_=self.add_model()
         cid=self.conversation()
+        _,mid,_=self.add_model()
         jid=self.submit(cid,level='medium')
         self.assertEqual(self.choose(cid,mid).status_code,200)
         job=self.claim()
@@ -497,8 +501,9 @@ class ProviderTests(unittest.TestCase):
         with self.store.db(True) as db:
             group=uuid.uuid4().hex
             db.execute('INSERT INTO ai_resource_groups(id,name) VALUES(?,?)',(group,'Independent PC'))
+        first_cid=self.conversation()
         _,mid,_=self.add_model(group=group)
-        first=self.submit()
+        first=self.submit(first_cid)
         a=self.claim()
         second_cid=self.conversation()
         self.choose(second_cid,mid)
@@ -517,14 +522,15 @@ class ProviderTests(unittest.TestCase):
         [Dependencies] Isolated Linux fixtures and temporary synthetic data; no production application or database.
         [Impact] Detects regressions without production data changes or real model calls.
         """
+        first_cid, third_cid = self.conversation(), self.conversation()
         _,mid,_=self.add_model()
-        self.submit()
+        self.submit(first_cid)
         a=self.claim()
         cid=self.conversation()
         self.choose(cid,mid)
         self.submit(cid,level='default')
         self.assertIsNone(self.claim())
-        response=self.client.post('/api/ai/conversations/'+self.conversation()+'/turns',json={'content':'third','reasoning_version':2,'level':'medium','client_key':uuid.uuid4().hex},headers=self.headers)
+        response=self.client.post('/api/ai/conversations/'+third_cid+'/turns',json={'content':'third','reasoning_version':2,'level':'medium','client_key':uuid.uuid4().hex},headers=self.headers)
         self.assertEqual(response.status_code,429)
         self.finish(a)
         self.assertIsNotNone(self.claim())
@@ -624,8 +630,8 @@ class ProviderTests(unittest.TestCase):
         [Dependencies] Isolated Linux fixtures and temporary synthetic data; no production application or database.
         [Impact] Detects regressions without production data changes or real model calls.
         """
-        _,mid,_=self.add_model()
         cid=self.conversation()
+        _,mid,_=self.add_model()
         self.submit(cid,content='My serial is TEST 42. Help create a new device.')
         job=self.claim()
         self.finish(job,[{'id':'draft','name':'save_equipment_draft','arguments':canonical({'operation':'create','fields':{'serial_number':'  TEST 42  '},'revision':0})}],reasoning='PRIVATE HIDDEN REASONING')
@@ -1014,8 +1020,8 @@ class ProviderTests(unittest.TestCase):
         [Dependencies] Existing request tool schema, source IDs, normalized text and model selection API.
         [Impact] Missing kind is requested again; draft storage never submits an approval request.
         """
-        _,mid,_=self.add_model()
         cid=self.conversation()
+        _,mid,_=self.add_model()
         self.submit(cid,content='Help request maker Draft Maker')
         self.finish(self.claim(),[{'id':'draft','name':'save_task_draft','arguments':canonical({'operation':'catalog_request','fields_json':canonical({'name':'  Draft Maker  '}),'revision':0})}])
         self.finish(self.claim())

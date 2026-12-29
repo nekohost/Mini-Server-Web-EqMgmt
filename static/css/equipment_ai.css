@@ -38,7 +38,7 @@
 #equipment-ai .ai-welcome-mark{display:inline-flex;align-items:center;justify-content:center;color:var(--ai-accent);background:var(--ai-soft);width:52px;height:52px;border-radius:17px;font-size:32px;margin-bottom:18px}
 #equipment-ai .ai-eyebrow{font-size:10px;font-weight:600;color:var(--ai-accent);letter-spacing:.1em;margin-bottom:8px}
 #equipment-ai .ai-welcome h3{font-size:clamp(23px,2.3vw,31px);font-weight:650;letter-spacing:-.05em}
-#equipment-ai .ai-welcome-description{color:var(--ai-muted);font-size:12px;line-height:1.9;margin-top:13px}
+#equipment-ai .ai-welcome-description{color:var(--ai-muted);font-size:12px;line-height:1.9;margin-top:13px;word-break:keep-all;text-wrap:balance}
 #equipment-ai .ai-suggestions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;margin-top:36px;text-align:left}
 #equipment-ai .ai-suggestions button{position:relative;border:1px solid var(--ai-line);background:var(--ai-bg);padding:18px 15px 23px;border-radius:12px;text-align:left;min-height:105px;transition:border-color .15s,transform .15s}
 #equipment-ai .ai-suggestions button:hover{border-color:var(--ai-accent);transform:translateY(-2px)}
@@ -76,6 +76,11 @@
 #equipment-ai .ai-composer-actions{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;margin-top:8px;min-width:0}
 #equipment-ai .ai-model-control{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:1 1 18rem;max-width:calc(var(--ai-model-max-width) + 9.5rem);min-width:0}
 #equipment-ai .ai-model-field{display:flex;align-items:center;gap:6px;flex:1 1 8rem;max-width:calc(var(--ai-model-max-width) + 3.25rem);min-width:0}
+#equipment-ai #ai-model.ai-serving-selected{border-color:var(--ai-semantic-ready,#087e78);font-weight:650}
+#equipment-ai #ai-serving-model{margin-top:6px;font-size:var(--ai-control-font-size);font-weight:650;line-height:1.5;color:var(--ai-semantic-ready,#087e78);overflow-wrap:anywhere}
+#equipment-ai #ai-model option{font-weight:400}
+#equipment-ai #ai-model option.ai-serving-option{font-weight:700;color:#086451;background:#ebfaf5}
+.dark #equipment-ai #ai-model option.ai-serving-option{color:#8debd1;background:#153b39}
 #equipment-ai .ai-level-control{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;grid-column:1;grid-row:1}
 #equipment-ai .ai-model-control label,#equipment-ai .ai-level-control label{font-size:var(--ai-control-font-size);line-height:1.4;color:var(--ai-muted);white-space:nowrap;flex-shrink:0}
 #equipment-ai .ai-composer-actions select,#equipment-ai #ai-model,#equipment-ai #ai-model-refresh{box-sizing:border-box;height:var(--ai-control-height);border:1px solid var(--ai-line);border-radius:7px;padding:0 8px;background:var(--ai-panel);color:var(--ai-text);font-size:var(--ai-control-font-size);line-height:normal;font-weight:400}

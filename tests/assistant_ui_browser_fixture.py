@@ -76,7 +76,7 @@ def run_ui_browser(project, assets, script, sizes=(320, 360, 384, 390, 412, 430,
     def viewport():
         """[Role] Creates an exact child viewport below Chromium's minimum top-window width."""
         width = int(request.args.get("width", "430"))
-        if width not in (320, 360, 384, 390, 412, 430, 760, 761, 820, 1425, 1440):
+        if width not in (320, 360, 384, 390, 412, 430, 760, 761, 820, 1023, 1024, 1425, 1440):
             return Response("unsupported fixture width", status=400)
         theme = "dark" if request.args.get("theme") == "dark" else "light"
         markup = '''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;background:#e9edf2;display:flex;justify-content:center"><iframe id="fixture-viewport" title="격리 UI 회귀" src="/?theme=THEME" style="width:WIDTHpx;height:1000px;flex:none;border:0;background:white"></iframe><pre id="browser-test-result" hidden></pre><script>addEventListener('message',event=>{if(event.origin===location.origin&&event.source===document.getElementById('fixture-viewport').contentWindow&&event.data.fixtureResult)document.getElementById('browser-test-result').textContent=event.data.fixtureResult;});</script></body></html>'''

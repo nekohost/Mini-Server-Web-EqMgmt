@@ -34,12 +34,14 @@ G1, G2 = '1' * 32, '2' * 32
 
 SHOTS = (
     ('providers', 'overview-pending', '개요 · 주소 변경 적용 대기와 진행 단계'),
+    ('providers', 'provider-default', '새 대화 기본 프로바이더 선택 및 저장'),
     ('providers', 'overview-legacy', '개요 · 이전 방식(이름만 변경)으로 생긴 대기'),
     ('providers', 'settings', '연결 설정 · 표시 정보(즉시)와 연결 경로·보안(시험 후 적용)'),
-    ('providers', 'models', '서빙 모델 · 요약 행과 펼친 설정'),
+    ('providers', 'models', '제공 모델 · 요약 행과 펼친 설정'),
     ('providers', 'new-connection', '연결 추가 · 새 연결 입력'),
     ('archive', 'archive', '저장된 모델 기록 · 전체 연결'),
     ('assistant', 'user-models', '사용자 AI 도우미 · 모델 선택 목록'),
+    ('assistant', 'user-draft', '새 대화 · 사용자가 고른 모델과 실시간 적재 상태'),
     ('providers', 'display-saved', '표시 정보 저장 · 이름이 즉시 반영된 결과'),
 )
 
@@ -84,6 +86,8 @@ def seed(store):
                 VALUES(?,?,?,?,?,?,0,?,?,?,?,?)''', (mid, pid, upstream, label, published, present, order, context,
                                                     profile(upstream, adapters[pid], tools, levels), verified, now - (95 if present else 3 * 86400)))
         db.execute('UPDATE ai_provider_settings SET default_model=?', ('d1' + '0' * 30,))
+        db.execute('INSERT INTO ai_provider_activity VALUES(?,?,?,?)',(B,2,now,canonical(['llama-3.3-70b-instruct'])))
+        db.execute('INSERT INTO ai_provider_activity VALUES(?,?,?,?)',(A,3,now,canonical(['gemma-4-26b-a4b-qat-ud-q4_k_xl'])))
         # A: real route change (new address + new CA) waiting for probes; one of two published models already passed.
         db.execute('''INSERT INTO ai_provider_candidates(provider,revision,parent,name,enabled,manual,sort_order,generation,discovered,result)
             VALUES(?,4,3,?,1,0,0,1,1,?)''', (A, '연구실 GPU A', '기존 공개 모델의 기능 시험 대기'))
@@ -116,6 +120,19 @@ DRIVER = r'''
       if(location.pathname==='/providers'){
         await wait(()=>document.querySelectorAll('#provider-list button').length===3,'connection list');
         assert(document.querySelector('#provider-list').textContent.includes('변경 적용 대기'),'list-shows-pending-badge');
+        if (innerWidth >= 1024) {
+          const boxes = [...document.querySelectorAll('.app-nav-link,.app-nav-control,.app-nav-title')].filter(n=>n.getClientRects().length).map(n=>n.getBoundingClientRect());
+          assert(boxes.length >= 6 && Math.max(...boxes.map(b=>b.top)) < Math.min(...boxes.map(b=>b.bottom)), 'wide-header-single-line');
+        }
+        assert(document.documentElement.scrollWidth<=innerWidth,'no-page-horizontal-overflow');
+        if(shot==='provider-default'){
+          assert($('provider-default').options.length===3, 'only-active-providers-and-auto');
+          $('provider-default').value='b'.repeat(32);
+          $('provider-default').dispatchEvent(new Event('change',{bubbles:true}));
+          $('provider-default-save').click();
+          await wait(()=>$('provider-dialog').open&&$('provider-dialog-title').textContent.includes('기본 프로바이더 저장 완료'),'preference saved');
+          assert($('provider-default').value==='b'.repeat(32),'preference-loaded-from-server');
+        }
         if(shot==='overview-pending'){await open('연구실 GPU A');
           assert($('provider-steps').children.length===4,'four-steps');
           assert($('provider-steps').textContent.includes('1 / 2 통과'),'probe-progress-1-of-2');
@@ -154,11 +171,16 @@ DRIVER = r'''
 
 USER_DRIVER = r'''
     const shotChoices = window.__shotChoices;
-    conversations.get(cid).selection_id = shotChoices.default_model;
+    const draftShot = new URLSearchParams(location.search).get('shot') === 'user-draft';
+    let inventoryReads = 0;
+    conversations.get(cid).selection_id = 'd1'+'0'.repeat(30);
     const choicesFetch = server.fetch.bind(server);
     server.fetch = async (path, options = {}) => {
         const url = new URL(path, location.origin);
-        if (url.pathname === '/api/ai/models') return server.respond({ success: true, ...shotChoices });
+        if (url.pathname === '/api/ai/models') {
+            inventoryReads++;
+            return server.respond({ success: true, ...shotChoices });
+        }
         if (url.pathname === '/api/ai/conversations' && (options.method || 'GET') === 'GET')
             return server.respond({ success: true, resume_conversation: url.searchParams.get('view') !== 'trash' ? { ...conversations.get(cid) } : null,
                 conversations: [...conversations.values()], next_cursor: null });
@@ -170,6 +192,9 @@ USER_DRIVER = r'''
         try {
             await wait(() => $('ai-model').options.length >= 5 && !$('ai-send').disabled, 'model list');
             const texts = [...$('ai-model').options].map(option => option.textContent);
+            if(!texts.slice(0,2).every(v=>v.startsWith('🟢') && v.includes('서빙 중')) || texts.slice(2).some(v=>v.includes('🟢'))) throw Error('two loaded choices first');
+            if(!texts[0].includes('사무실 PC B') || $('ai-model').value!=='d1'+'0'.repeat(30)) throw Error('preference or saved choice not respected');
+            checks.push('loaded-first-with-provider-preference','existing-selection-preserved');
             if (texts.some(text => text.includes('Q4_K_M') || text.includes('Mistral'))) throw Error('absent record offered to users');
             checks.push('absent-records-not-offered');
             const notice = $('ai-unavailable-models');
@@ -179,6 +204,31 @@ USER_DRIVER = r'''
             await sleep(150);
             if (!notice.getClientRects().length || !notice.textContent.includes('Qwen3.6 35B')) throw Error('unavailable notice must show when the model panel opens');
             checks.push('unavailable-notice-shown-in-open-model-panel');
+            if (draftShot) {
+                const count = conversations.size;
+                $('ai-new').click();
+                await wait(() => !$('ai-welcome').hidden && $('ai-model').value === shotChoices.default_model, 'loaded default in new draft');
+                if (!$('ai-model').classList.contains('ai-serving-selected')) throw Error('serving highlight missing');
+                checks.push('draft-uses-serving-preference');
+                const manual = shotChoices.models[1].id;
+                $('ai-model').value = manual;
+                $('ai-model').dispatchEvent(new Event('change',{bubbles:true}));
+                shotChoices.models[0].fresh_for = 0.35;
+                const before = inventoryReads;
+                $('ai-model-refresh').click();
+                await wait(() => inventoryReads > before && !$('ai-model-refresh').disabled, 'inventory response');
+                await wait(() => $('ai-model').querySelectorAll('.ai-serving-option').length === 1, 'independent expiry');
+                if ($('ai-model').value !== manual || !$('ai-model').classList.contains('ai-serving-selected') ||
+                    $('ai-model').options[0].value !== manual || inventoryReads !== before + 1 ||
+                    conversations.size !== count || !$('ai-welcome').textContent.includes('SQL')) throw Error('expiry changed manual draft or caused a background request');
+                checks.push('draft-preserves-explicit-selection','expired-provider-only-loses-green','no-idle-refresh-or-chat-created');
+                await sleep(150);
+                if (!$('ai-serving-model').getClientRects().length || !$('ai-serving-model').textContent.includes('Gemma 4 26B QAT') ||
+                    $('ai-serving-model').scrollWidth > $('ai-serving-model').clientWidth + 1) throw Error('selected serving name clipped');
+                checks.push('full-serving-model-name-in-open-panel');
+                window.__shot = JSON.stringify({status:'pass',view:'user-draft',width:innerWidth,theme,checks,production_data_used:false});
+                return;
+            }
             // Fixture-only presentation: render the native select as an open list so the screenshot shows every choice.
             $('ai-model').size = $('ai-model').options.length;
             Object.assign($('ai-model').style, { height: 'auto', minHeight: '0', maxHeight: 'none', width: innerWidth > 760 ? '460px' : '100%', overflow: 'hidden' });
@@ -322,12 +372,20 @@ def run_browser(project, assets):
 
     @app.get('/assistant')
     def assistant_page():
+        with store.db(True) as db:
+            db.execute('UPDATE ai_provider_activity SET observed=?',(time.time(),))
         script = 'window.__shotChoices=' + json.dumps(registry.choices()) + ';\n' + transport.split(anchor, 1)[0] + USER_DRIVER
         return page('equipment_ai.html', '<script src="/static/js/equipment_ai.js"', script, {'NickName': '격리 사용자', 'Role': 'user'})
 
     @app.get('/api/admin/ai/providers')
     def admin_list():
         return jsonify(success=True, **registry.admin_list())
+
+    @app.post('/api/admin/ai/providers/default')
+    def default_provider():
+        payload = request.get_json()
+        registry.set_default_provider(payload['provider_id'],payload['previous'],payload['revision'])
+        return jsonify(success=True)
 
     @app.post('/api/admin/ai/providers/<pid>/display')
     def admin_display(pid):
@@ -356,12 +414,13 @@ def run_browser(project, assets):
     try:
         for width in (1440, 384):
             for route, name, caption in SHOTS:
-                url = 'http://127.0.0.1:' + str(server.server_port) + '/' + route + ('?shot=' + name if route == 'providers' else '')
+                url = 'http://127.0.0.1:' + str(server.server_port) + '/' + route + '?shot=' + name
                 result, png = capture(url, width)
                 result.update(view='connection-' + name, caption=caption, width=width, screenshot=base64.b64encode(png).decode())
                 results.append(result)
             # Restore the renamed connection so the next width starts from identical synthetic data.
             registry.display(B, {'name': '사무실 PC B', 'sort_order': 1, 'manual': False, 'revision': 2})
+            registry.set_default_provider(None, B, None)
     finally:
         server.shutdown()
         thread.join(timeout=5)

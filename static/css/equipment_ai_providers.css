@@ -12,6 +12,13 @@
 #ai-providers-admin .provider-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:15px 0}
 /* Toolbar buttons use the shared size; fields and dialogs retain their own layout. */
 #ai-providers-admin .provider-toolbar > button { margin: 0; padding-block: .375rem; border-radius: var(--toolbar-radius); }
+#ai-providers-admin .provider-default-form{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem;margin:0 0 1rem}
+#ai-providers-admin .provider-default-form label{font-weight:600;margin:0}
+#ai-providers-admin .provider-default-form select{width:auto;max-width:16rem;min-width:0;flex:1 1 9rem;color:inherit;background:var(--card-bg,#fff);border:1px solid var(--border-color,#ccd4e0);border-radius:7px;padding:0 .55rem}
+#ai-providers-admin .provider-default-form select,#ai-providers-admin #provider-default-save{height:2.35rem;margin:0;padding-block:0}
+#ai-providers-admin #provider-priority{font-size:.8rem;line-height:1.5;flex:1 1 22rem}
+.dark #ai-providers-admin .provider-default-form select{background:#1e293b;color:#f1f5f9;border-color:#475569}
+@media(max-width:580px){#ai-providers-admin .provider-default-form label{width:100%}#ai-providers-admin .provider-default-form select{max-width:none}}
 #ai-providers-admin .provider-workspace{display:grid;grid-template-columns:230px minmax(0,1fr);gap:22px}
 #ai-providers-admin nav{display:flex;flex-direction:column;align-items:stretch}
 #ai-providers-admin nav button{text-align:left;overflow-wrap:anywhere}#ai-providers-admin nav button[aria-current=true]{border-color:#3674bd;background:#3674bd18}

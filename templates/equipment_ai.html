@@ -36,7 +36,7 @@
       <div id="ai-entry" class="ai-entry"><span id="ai-entry-text" role="status">대화를 불러오는 중입니다.</span><button type="button" class="ai-button" id="ai-entry-retry" hidden>다시 불러오기</button></div>
       <div id="ai-welcome" class="ai-welcome" hidden>
         <span class="ai-welcome-mark" aria-hidden="true">✦</span><p class="ai-eyebrow">nekohost 관리 채널 AI 도우미</p>
-        <h3>어떤 일을 도와드릴까요?</h3><p class="ai-welcome-description">내 장비를 찾아보고, 정보를 정리하고, 필요한 신청을 준비하세요.<br>궁금한 점을 편하게 물어보셔도 됩니다.</p>
+        <h3>어떤 일을 도와드릴까요?</h3><p class="ai-welcome-description">번역, 코딩, SQL 작성, 자료 조사부터 내 장비 관리까지 편하게 요청하세요.</p>
         <div class="ai-suggestions">
           <button type="button" hidden data-prompt="내 장비 중 보증 기한이 가까운 장비를 찾아줘." data-tool="search_equipment" data-own="true"><span>내 장비 살펴보기</span><small>보유 장비와 관리 기한 확인</small><b aria-hidden="true">↗</b></button>
           <button type="button" hidden data-prompt="내 장비를 새로 등록하려고 해. 필요한 정보를 하나씩 물어봐 줘." data-write="true" data-tool="prepare_equipment_create"><span>장비 등록 도와주기</span><small>정보를 모아 등록 내용 준비</small><b aria-hidden="true">↗</b></button>
@@ -53,11 +53,15 @@
       <div id="ai-first-uncertain" class="ai-entry-recovery" hidden><span role="status">첫 메시지 접수 결과를 확인하지 못했습니다.</span><button class="ai-button" id="ai-first-retry" type="button">같은 요청 다시 확인</button></div>
       <form id="ai-form" class="ai-composer">
         <label for="ai-input" class="ai-sr-only">AI 도우미에게 보낼 내용</label>
-        <textarea id="ai-input" name="content" rows="2" maxlength="8000" aria-describedby="ai-connection-status" enterkeyhint="send" aria-keyshortcuts="Enter" placeholder="내 장비에 대해 물어보거나, 필요한 일을 요청해 보세요." required></textarea>
+        <textarea id="ai-input" name="content" rows="2" maxlength="8000" aria-describedby="ai-connection-status" enterkeyhint="send" aria-keyshortcuts="Enter" placeholder="질문이나 요청을 입력하세요." required></textarea>
         <div class="ai-composer-actions">
           <div class="ai-level-control"><label for="ai-level">추론</label><select id="ai-level" aria-label="추론 수준" aria-describedby="ai-level-help ai-reasoning-support" disabled><option value="off" disabled>off</option><option value="low" disabled>low</option><option value="medium" selected disabled>medium</option><option value="high" disabled>high</option><option value="xhigh" disabled>xhigh</option><option value="max" disabled>max</option></select><span id="ai-level-help" class="ai-sr-only">모델별 지원과 관리자 허용 단계를 확인합니다.</span></div>
           <div class="ai-inline-disclosures">
-            <details id="ai-model-settings" class="ai-control-support ai-model-settings"><summary title="AI 모델 선택"><span>AI 모델 선택</span></summary><div id="ai-model-panel" class="ai-control-panel"><div class="ai-model-control"><div class="ai-model-field"><label for="ai-model">AI 모델</label><select id="ai-model" aria-describedby="ai-model-status ai-unavailable-models"></select></div><button id="ai-model-refresh" class="ai-button" type="button">목록 새로고침</button></div><div id="ai-unavailable-models" class="ai-unavailable-models" hidden><p class="ai-unavailable-title">사용할 수 없는 모델</p><ul id="ai-unavailable-model-reasons"></ul></div></div></details>
+            <details id="ai-model-settings" class="ai-control-support ai-model-settings"><summary title="AI 모델 선택"><span>AI 모델 선택</span></summary><div id="ai-model-panel" class="ai-control-panel">
+              <div class="ai-model-control"><div class="ai-model-field"><label for="ai-model">AI 모델</label><select id="ai-model" aria-describedby="ai-model-status ai-unavailable-models"></select></div><button id="ai-model-refresh" class="ai-button" type="button">목록 새로고침</button></div>
+              <p id="ai-serving-model" aria-hidden="true" hidden></p>
+              <div id="ai-unavailable-models" class="ai-unavailable-models" hidden><p class="ai-unavailable-title">사용할 수 없는 모델</p><ul id="ai-unavailable-model-reasons"></ul></div>
+            </div></details>
             <details id="ai-reasoning-support" class="ai-control-support" hidden><summary title="추론 단계 지원 안내"><span>추론 단계 지원 안내</span></summary><div id="ai-reasoning-panel" class="ai-control-panel"><ul id="ai-reasoning-reasons"></ul></div></details>
           </div>
           <div class="ai-send-actions"><button id="ai-send" type="submit" disabled class="ai-send" aria-label="메시지 보내기"><span aria-hidden="true">↑</span></button></div>

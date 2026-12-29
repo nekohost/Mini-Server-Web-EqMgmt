@@ -178,11 +178,11 @@ class ModelResponse:
 def model_request(policy, base, path, key='', payload=None, timeout=1800):
     """[MINI-COMMENT: ASSISTANT.TRANSPORT.MODEL_REQUEST]
     [EN rev.2]
-    [Role] Calls only GET models or POST chat completions over a checked pinned socket.
+    [Role] Uses only fixed model endpoints over a checked pinned socket.
     [Dependencies] EndpointPolicy and standard certificate verification, with no proxy/redirect support.
     [Impact] JSON discovery is bounded and inference is never automatically retried.
     """
-    if path not in ('/models', '/chat/completions') or (path == '/models') != (payload is None):
+    if path not in ('/models', '/props', '/chat/completions') or (path == '/chat/completions') != (payload is not None):
         raise ValueError('unsupported adapter path/method')
     url, address, port = policy.destination(base)
     cls = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
@@ -212,7 +212,8 @@ def model_request(policy, base, path, key='', payload=None, timeout=1800):
         except OSError:
             raise BeforeSendError('주소 단계에서 승인한 IP와 포트에 연결할 수 없습니다.') from None
         connection.sock.settimeout(timeout)
-        connection.request('GET' if payload is None else 'POST', '/v1' + path, body=body, headers=headers)
+        target = '/props' if path == '/props' else '/v1' + path
+        connection.request('GET' if payload is None else 'POST', target, body=body, headers=headers)
         return ModelResponse(connection, connection.getresponse())
     except Exception:
         connection.close()

@@ -13,7 +13,7 @@ from .policy import AssistantError, LEVELS, canonical, object_only, text
 from .reasoning import LEGACY_UI, VERSION as REASONING_VERSION, known_levels, normalize_profile, public_settings, validate_settings
 from .transport import EndpointPolicy, model_request
 from .provider_trust import BeforeSendError, LEGACY_PROVIDER, STRATA_HTTP, RevisionPolicy, certificate, check_peer, origin, resolve_addresses
-from . import provider_candidates as candidates
+from . import provider_candidates as candidates, serving
 
 PROTOCOL = 4
 LEGACY_MODEL = '0' * 31 + '2'
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS ai_providers(id TEXT PRIMARY KEY,name TEXT NOT NULL,r
 CREATE TABLE IF NOT EXISTS ai_provider_revisions(provider TEXT NOT NULL,revision INTEGER NOT NULL,base_url TEXT NOT NULL,adapter TEXT NOT NULL,resource_group TEXT NOT NULL REFERENCES ai_resource_groups(id),credential TEXT NOT NULL DEFAULT '',created REAL NOT NULL,PRIMARY KEY(provider,revision));
 CREATE TABLE IF NOT EXISTS ai_provider_models(id TEXT PRIMARY KEY,provider TEXT NOT NULL REFERENCES ai_providers(id),upstream TEXT NOT NULL,label TEXT NOT NULL,published INTEGER NOT NULL DEFAULT 1,present INTEGER NOT NULL DEFAULT 1,manual INTEGER NOT NULL DEFAULT 0,sort_order INTEGER NOT NULL DEFAULT 0,context_tokens INTEGER NOT NULL DEFAULT 4096,profile TEXT NOT NULL DEFAULT '{}',verified_revision INTEGER,checked REAL,UNIQUE(provider,upstream));
 CREATE TABLE IF NOT EXISTS ai_provider_settings(id INTEGER PRIMARY KEY CHECK(id=1),default_model TEXT);
+CREATE TABLE IF NOT EXISTS ai_provider_activity(provider TEXT NOT NULL REFERENCES ai_providers(id),revision INTEGER NOT NULL,observed REAL NOT NULL,loaded TEXT NOT NULL,PRIMARY KEY(provider,revision));
 INSERT OR IGNORE INTO ai_provider_settings(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS ai_task_drafts(conversation TEXT PRIMARY KEY REFERENCES conversations(id),revision INTEGER NOT NULL,data TEXT NOT NULL,source_message INTEGER NOT NULL,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS ai_selection_events(id INTEGER PRIMARY KEY,conversation TEXT NOT NULL,selection TEXT,level TEXT NOT NULL,revision INTEGER NOT NULL,created REAL NOT NULL);
@@ -59,6 +60,7 @@ def migrate(db):
             db.execute(statement)
     candidates.migrate_trust(db)
     additions = {
+        'ai_provider_settings': {'default_provider': 'TEXT'},
         'conversations': {'selection_id': 'TEXT', 'next_level': "TEXT NOT NULL DEFAULT 'low'", 'selection_revision': 'INTEGER NOT NULL DEFAULT 0'},
         'jobs': {'selection_id': 'TEXT', 'route_snapshot': "TEXT NOT NULL DEFAULT '{}'", 'resource_group': 'TEXT', 'purpose': "TEXT NOT NULL DEFAULT 'chat'", 'probe_plan': "TEXT NOT NULL DEFAULT '[]'", 'handoff_chars':'INTEGER NOT NULL DEFAULT 0'},
     }
@@ -218,18 +220,37 @@ class Registry:
         """
         with self.store.db() as db:
             models = []
-            for row in db.execute('''SELECT m.*,p.name,p.revision,p.enabled,p.retired,p.last_checked,p.last_error,r.adapter FROM ai_provider_models m
+            default, preferred = db.execute('SELECT default_model,default_provider FROM ai_provider_settings WHERE id=1').fetchone()
+            activity = serving.observations(db, time.time())
+            for row in db.execute('''SELECT m.*,p.name,p.revision,p.enabled,p.retired,p.last_checked,p.last_error,r.adapter,t.revoked FROM ai_provider_models m
                     JOIN ai_providers p ON p.id=m.provider JOIN ai_provider_revisions r ON r.provider=p.id AND r.revision=p.revision
-                    WHERE m.published=1 AND m.present=1 ORDER BY p.sort_order,p.name,m.sort_order,m.label,m.id'''):
+                    LEFT JOIN ai_provider_trust t ON t.provider=p.id AND t.revision=p.revision
+                    WHERE m.published=1 AND m.present=1 ORDER BY p.sort_order,p.name,p.id,m.sort_order,m.label,m.id'''):
                 profile = normalize_profile(row['upstream'], row['adapter'], json.loads(row['profile']))
                 ready = bool(row['enabled'] and not row['retired'] and row['present'] and row['verified_revision'] == row['revision'] and profile.get('chat') and (not profile['enabled_levels'] or profile['levels']) and (not row['last_error'] or row['manual']))
-                models.append({'id': row['id'], 'provider': row['name'], 'label': row['label'], 'available': ready,
+                ready = ready and row['revoked'] is None
+                loaded, ttl = activity.get(row['provider'], ((), 0))
+                online = ready and ttl > 0
+                active = online and row['upstream'] in loaded
+                priority = serving.rank(ready, active, online, row['provider'] == preferred, row['id'] == default)
+                models.append((priority, {'id': row['id'], 'provider': row['name'], 'label': row['label'], 'available': ready,
+                    'online': online, 'serving': active, 'fresh_for': round(ttl, 3) if online else 0,
                     'reason': '' if ready else '연결/공개 상태 또는 현재 설정의 모델 시험을 확인해 주세요.', 'tools': bool(profile.get('tools')) if ready else False,
                     'levels': profile.get('levels', []) if ready else [], 'last_checked': row['last_checked'],
-                    **public_settings(row['upstream'], row['adapter'], profile)})
-            default = db.execute('SELECT default_model FROM ai_provider_settings WHERE id=1').fetchone()[0]
-        eligible = [m['id'] for m in models if m['available']]
-        return {'models': models, 'default_model': default if default in eligible else (eligible[0] if eligible else None)}
+                    **public_settings(row['upstream'], row['adapter'], profile)}))
+        ordered = [item for _, item in sorted(models, key=lambda pair: pair[0])]
+        return {'models': ordered, 'default_model': next((m['id'] for m in ordered if m['available']), None)}
+
+    def set_default_provider(self, pid, previous, revision):
+        """연결을 전환하거나 저장된 대화를 바꾸지 않고 새 대화의 선호 연결만 저장한다."""
+        with self.store.db(True) as db:
+            if pid is not None and (type(revision) is not int or not db.execute(
+                    'SELECT 1 FROM ai_providers WHERE id=? AND enabled=1 AND retired=0 AND revision=? AND revision>0',
+                    (pid, revision)).fetchone()):
+                raise AssistantError('활성 연결을 다시 선택해 주세요.', 409)
+            if not db.execute('UPDATE ai_provider_settings SET default_provider=? WHERE id=1 AND default_provider IS ?',
+                              (pid, previous)).rowcount:
+                raise AssistantError('기본 프로바이더가 변경되었습니다. 목록을 다시 확인해 주세요.', 409)
 
     def admin_list(self):
         """[MINI-COMMENT: ASSISTANT.PROVIDERS.REGISTRY.ADMIN_LIST]
@@ -269,8 +290,8 @@ class Registry:
                     model['profile'] = canonical(profile)
                     model.update(public_settings(model['upstream'], p['adapter'], profile))
             groups = [dict(r) for r in db.execute('SELECT * FROM ai_resource_groups ORDER BY name')]
-            default = db.execute('SELECT default_model FROM ai_provider_settings WHERE id=1').fetchone()[0]
-        return {'providers': providers, 'groups': groups, 'default_model': default, 'encryption_configured': bool(self.config.get('USER_AI_PROVIDER_ENCRYPTION_KEY'))}
+            default, preferred = db.execute('SELECT default_model,default_provider FROM ai_provider_settings WHERE id=1').fetchone()
+        return {'providers': providers, 'groups': groups, 'default_model': default, 'default_provider': preferred, 'encryption_configured': bool(self.config.get('USER_AI_PROVIDER_ENCRYPTION_KEY'))}
 
     def connection(self, pid, revision):
         """Resolve only an immutable DB version. Older rows seal their deployment-approved pins once."""
@@ -523,7 +544,12 @@ class Registry:
             if item.get('type') in ('embedding','embeddings','tts','audio','image') or any(x in mid.lower() for x in ('embedding','embed-','tts-')):
                 continue
             ids.append((mid, mid.replace('\\','/').rsplit('/',1)[-1] or mid))
-        return ids
+        def get_properties():
+            with model_request(RevisionPolicy(pid, trust), trust['origin'], '/props',
+                               self.secret(credential), timeout=3) as response:
+                return response.json() if response.status_code == 200 else None
+
+        return ids, serving.loaded_models(items, get_properties)
 
     def discover(self, pid, force=False, candidate_revision=None, actor=0):
         """[MINI-COMMENT: ASSISTANT.PROVIDERS.REGISTRY.DISCOVER]
@@ -538,31 +564,38 @@ class Registry:
                 if not row:
                     raise AssistantError('활성 연결을 찾을 수 없습니다.',404)
                 revision = row['revision']
-                if not force and row['last_checked'] and time.time()-row['last_checked'] < 60:
+                if not force and row['last_checked'] and time.time()-row['last_checked'] < serving.FRESH_SECONDS:
                     return
             else:
                 row = candidates.pending(db,pid,candidate_revision)
                 revision, generation = row['revision'], row['generation']+1
                 db.execute("UPDATE ai_provider_candidates SET generation=?,discovered=0,result='모델 목록 조회 중' WHERE provider=?", (generation,pid))
+        started = time.time()
         try:
-            items = self._inventory(pid, revision)
+            items, loaded = self._inventory(pid, revision)
             with self.store.db(True) as db:
                 if candidate_revision is not None:
                     cand = candidates.pending(db,pid,revision,generation)
                     candidates.record_inventory(db,cand,items)
+                    serving.record(db, pid, revision, time.time(), loaded)
                     candidates.audit(db,pid,revision,actor,'models_passed')
                     return
                 if not db.execute('''SELECT 1 FROM ai_providers p JOIN ai_provider_trust t ON t.provider=p.id AND t.revision=p.revision
                     WHERE p.id=? AND p.revision=? AND p.retired=0 AND t.revoked IS NULL''',(pid,revision)).fetchone():
                     raise AssistantError('조회 중 연결 설정이 변경되었습니다.',409)
                 existing = {r[0] for r in db.execute('SELECT upstream FROM ai_provider_models WHERE provider=?',(pid,))}
+                last = db.execute('SELECT last_checked FROM ai_providers WHERE id=?',(pid,)).fetchone()[0]
+                if last and last > started:
+                    return
                 if len(existing | {mid for mid,_ in items}) > 500:
                     raise AssistantError('모델 보관 한도를 초과했습니다.',429)
                 db.execute('UPDATE ai_provider_models SET present=manual WHERE provider=?',(pid,))
                 for mid,label in items:
                     db.execute('''INSERT INTO ai_provider_models(id,provider,upstream,label,present,checked) VALUES(?,?,?,?,1,?)
                        ON CONFLICT(provider,upstream) DO UPDATE SET present=1,checked=excluded.checked''',(uuid.uuid4().hex,pid,mid,label,time.time()))
-                db.execute('UPDATE ai_providers SET last_checked=?,last_error=NULL WHERE id=?',(time.time(),pid))
+                checked = time.time()
+                serving.record(db, pid, revision, checked, loaded)
+                db.execute('UPDATE ai_providers SET last_checked=?,last_error=NULL WHERE id=?',(checked,pid))
         except Exception as error:
             reason = str(error) if isinstance(error,AssistantError) else '모델 목록 응답을 확인하지 못했습니다.'
             with self.store.db(True) as db:
@@ -571,7 +604,7 @@ class Registry:
                     db.execute('UPDATE ai_provider_candidates SET result=? WHERE provider=?',(reason,pid))
                     candidates.audit(db,pid,revision,actor,reason)
                 else:
-                    db.execute('UPDATE ai_providers SET last_checked=?,last_error=? WHERE id=? AND revision=?',(time.time(),reason,pid,revision))
+                    db.execute('UPDATE ai_providers SET last_checked=?,last_error=? WHERE id=? AND revision=? AND (last_checked IS NULL OR last_checked<=?)',(time.time(),reason,pid,revision,started))
             raise AssistantError(reason, error.status if isinstance(error,AssistantError) else 422) from None
 
     def revoke_trust(self, pid, revision, actor):
