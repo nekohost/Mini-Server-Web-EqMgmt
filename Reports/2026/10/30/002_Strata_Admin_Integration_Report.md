@@ -2,7 +2,7 @@
 work_id: IMPL-20261030-STRATA-ADMIN
 created_at: 2026-10-30
 owner: Codex
-status: source-pulled-linux-tests-passed-preparing-service-apply
+status: source-pulled-linux-tests-passed-awaiting-sudo-authentication
 ---
 
 # 관리자용 Strata 구현 및 검증 결과
@@ -79,3 +79,7 @@ Linux Python 격리 테스트 23건과 JavaScript 브리지 테스트 6건 모�
 260의 기존 API 키는 일회용 RSA-OAEP-SHA256으로 암호화해 서버로 전달했다. 개인 복호화 키와 입력 파일은 서버의 사용자 전용 private release 디렉터리에 있으며 실제 값을 대화·소스·Git에 출력하지 않았다. 해당 키로 서버에서 `/v1/models` 인증 200 및 모델 한 개를 확인했다.
 
 서비스 적용 도구는 Staging에서 AST 검사 후 `tools/deploy_strata.py`로 병합했다. 정확한 Git commit·PID·명령·DB 경로를 확인하고 root private 설정/DB 사본을 남긴다. 기존 HTTPS server 블록에 단일 include만 추가하고 기존 설정 전체를 보존한다. `nginx -t` 후 기존 Python 앱을 같은 사용자·명령으로 재시작하고 Nginx reload 및 접근 경계를 검사한다. 업무 테이블 지문 불일치나 적용 실패 시 설정·실행 환경·Git 이전 버전으로 복구한다.
+
+## 2026-10-30 검증 기록 보완
+
+당시 배포 도구를 반영하고 설정 파서 시험 5건과 실제 Nginx 바이너리를 사용한 격리 시험 9건을 통과했다. 격리 시험은 임시 데이터와 가상 계정을 사용했다. 이 문서의 인증 대기는 당시 상태이며 현재 운영 상태를 뜻하지 않는다.
